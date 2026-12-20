@@ -182,6 +182,12 @@
       this._tone("sawtooth", big ? 115 : 140, 28, big ? 0.48 : 0.26, big ? 0.14 : 0.09);
     }
 
+    thrusterBreak() {
+      this._noise(0.24, 950, 0.13);
+      this._tone("sawtooth", 230, 58, 0.24, 0.09, 0);
+      this._tone("square", 150, 46, 0.18, 0.05, 0.06);
+    }
+
     levelComplete() {
       const notes = [523.25, 659.25, 783.99, 1046.5];
       notes.forEach((n, i) => {

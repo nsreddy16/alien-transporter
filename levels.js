@@ -115,7 +115,7 @@
       versusTime: 120,
       parTime: 48,
       silverTime: 78,
-      gravity: 0.036,
+      gravity: 0.046,
       spawn: { p1: { x: 185, y: 545 }, p2: { x: 1015, y: 545 } },
       exit: { x: 600, y: 112 },
       terrain: [
@@ -161,7 +161,7 @@
       versusTime: 135,
       parTime: 65,
       silverTime: 100,
-      gravity: 0.038,
+      gravity: 0.048,
       spawn: { p1: { x: 170, y: 550 }, p2: { x: 1030, y: 550 } },
       exit: { x: 600, y: 105 },
       terrain: [
@@ -221,7 +221,7 @@
       versusTime: 140,
       parTime: 68,
       silverTime: 105,
-      gravity: 0.04,
+      gravity: 0.05,
       spawn: { p1: { x: 165, y: 548 }, p2: { x: 1035, y: 548 } },
       exit: { x: 600, y: 100 },
       terrain: [
@@ -287,7 +287,7 @@
       versusTime: 150,
       parTime: 82,
       silverTime: 122,
-      gravity: 0.041,
+      gravity: 0.052,
       spawn: { p1: { x: 155, y: 625 }, p2: { x: 1045, y: 625 } },
       exit: { x: 600, y: 190 },
       terrain: [
@@ -358,7 +358,7 @@
       versusTime: 155,
       parTime: 86,
       silverTime: 128,
-      gravity: 0.043,
+      gravity: 0.054,
       spawn: { p1: { x: 148, y: 152 }, p2: { x: 1052, y: 152 } },
       exit: { x: 600, y: 96 },
       terrain: [
@@ -433,7 +433,7 @@
       versusTime: 165,
       parTime: 96,
       silverTime: 142,
-      gravity: 0.045,
+      gravity: 0.056,
       spawn: { p1: { x: 150, y: 625 }, p2: { x: 1050, y: 625 } },
       exit: { x: 440, y: 88 },
       terrain: [

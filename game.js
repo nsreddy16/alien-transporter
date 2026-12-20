@@ -5,28 +5,17 @@
   const SAVE_KEY = "alien_transporter_save_v2";
   const TAXI_RADIUS = 17;
   const MAX_ACTIVE_ALIENS = 2;
+  const THRUSTER_X = 13.5;
+  const THRUSTER_Y = 16;
+  const THRUSTER_HIT_SHARE = 0.85;
 
   const canvas = document.getElementById("game");
   const ctx = canvas.getContext("2d");
   const overlay = document.getElementById("overlay");
   const levelBadge = document.getElementById("level-badge");
 
-  // Cached HUD refs
+  // Cached HUD refs (the top strip; player gauges are drawn on the canvas itself)
   const hudRefs = {
-    p1Wrap: document.getElementById("hud-p1"),
-    p1Lives: document.getElementById("p1-lives"),
-    p1Fuel: document.getElementById("p1-fuel-bar"),
-    p1Hull: document.getElementById("p1-hull-bar"),
-    p1Cargo: document.getElementById("p1-cargo"),
-
-    p2Wrap: document.getElementById("hud-p2"),
-    p2JoinPrompt: document.getElementById("p2-join-prompt"),
-    p2Live: document.getElementById("p2-live"),
-    p2Lives: document.getElementById("p2-lives"),
-    p2Fuel: document.getElementById("p2-fuel-bar"),
-    p2Hull: document.getElementById("p2-hull-bar"),
-    p2Cargo: document.getElementById("p2-cargo"),
-
     goal: document.getElementById("hud-goal"),
     coins: document.getElementById("hud-coins"),
     time: document.getElementById("hud-time"),
@@ -35,8 +24,6 @@
     btnPause: document.getElementById("btn-pause"),
     btnMenu: document.getElementById("btn-menu"),
   };
-
-  let lastLivesKey = { p1: "", p2: "" };
 
   function defaultSave() {
     return {
@@ -47,7 +34,7 @@
       upgrades: { fuel: 0, thrust: 0, hull: 0, magnet: 0 },
       ownedSkins: ["mint", "cobalt"],
       selectedSkin: "mint",
-      hardcore: false,
+      autoLevel: false, // off by default: manual flight, you level the ship yourself
       muted: false,
     };
   }
@@ -57,9 +44,11 @@
       const raw = localStorage.getItem(SAVE_KEY);
       if (!raw) return defaultSave();
       const parsed = JSON.parse(raw);
+      const { hardcore: _legacyHardcore, ...rest } = parsed;
       return {
         ...defaultSave(),
-        ...parsed,
+        ...rest,
+        autoLevel: parsed.autoLevel === true,
         upgrades: { ...defaultSave().upgrades, ...(parsed.upgrades || {}) },
         ownedSkins: Array.isArray(parsed.ownedSkins) ? parsed.ownedSkins : ["mint", "cobalt"],
       };
@@ -156,6 +145,7 @@
       maxHull: 100 + u.hull * 28,
       damageScale: Math.max(0.55, 1 - u.hull * 0.1),
       magnetRadius: u.magnet === 0 ? 0 : 72 + u.magnet * 38,
+      thrusterHp: 50 + u.hull * 8,
     };
   }
 
@@ -410,7 +400,6 @@
     game.runDeliveries = 0;
     game.runCrashes = 0;
     game.lastResult = null;
-    lastLivesKey = { p1: "", p2: "" };
 
     game.village = buildVillageCache(game.level);
 
@@ -506,7 +495,6 @@
     }
 
     updateLevelBadge();
-    updateCornerHudVisibility();
     updateHudDom();
   }
 
@@ -534,18 +522,7 @@
     emitParticles(p2.x, p2.y, 18, "#ff86a8", 3.0, 2.8, 0.7);
     addPopup(p2.x, p2.y - 34, "P2 JOINED CO-OP!", "#ff86a8");
     updateLevelBadge();
-    updateCornerHudVisibility();
     updateHudDom();
-  }
-
-  function updateCornerHudVisibility() {
-    const show = game.screen === "playing" || game.screen === "paused";
-    const p2Live = game.coopJoined && game.players.length > 1;
-    hudRefs.p1Wrap.classList.toggle("hidden", !show);
-    hudRefs.p2Wrap.classList.toggle("hidden", !show);
-    hudRefs.p2Wrap.classList.toggle("join", !p2Live);
-    hudRefs.p2JoinPrompt.classList.toggle("hidden", p2Live);
-    hudRefs.p2Live.classList.toggle("hidden", !p2Live);
   }
 
   function createPlayer(cfg) {
@@ -582,7 +559,14 @@
       thrusting: false,
       pickupCooldown: 0,
       squish: 0,
-      lostFin: null,
+      thrusters: {
+        left: { hp: cfg.stats.thrusterHp, maxHp: cfg.stats.thrusterHp, broken: false, hitFlash: 0 },
+        right: { hp: cfg.stats.thrusterHp, maxHp: cfg.stats.thrusterHp, broken: false, hitFlash: 0 },
+      },
+      sideContact: false,
+      sideRolling: false,
+      tipTime: 0,
+      tipDamaged: false,
       damagedSkid: false,
       smokeTimer: 0,
     };
@@ -729,7 +713,6 @@
       overlay.classList.add("hidden");
     }
     hudRefs.btnPause.textContent = paused ? "Resume" : "Pause";
-    updateCornerHudVisibility();
   }
 
   // ---------- Overlays ----------
@@ -738,7 +721,6 @@
     SFX.setThrust(0);
     hudRefs.btnPause.textContent = "Pause";
     loadLevelScene(Math.min(save.unlocked - 1, LEVELS.length - 1), false);
-    updateCornerHudVisibility();
     renderMenuOverlay();
   }
 
@@ -750,8 +732,9 @@
         <p class="eyebrow">Classic Cavern Space-Taxi · Drop-in Co-op</p>
         <h2 class="title-xl">Alien Transporter</h2>
         <p class="subtitle">
-          Ferry aliens between cozy underground village homes, manage momentum and fuel,
-          soften your landings to protect your hull, and press <strong>W</strong> anytime for 2P Co-op!
+          Ferry aliens between cozy underground village homes, manage momentum and fuel, land gently
+          on your legs, and mind your two side thrusters — knock one out and you'll have to limp along
+          on the other! Press <strong>W</strong> anytime for 2P Co-op!
         </p>
 
         <div class="stat-strip">
@@ -767,13 +750,12 @@
         </div>
 
         <label class="toggle-chip">
-          <input type="checkbox" id="act-hardcore" ${save.hardcore ? "checked" : ""} />
-          <span>Hardcore flight (no auto-leveling)</span>
+          <input type="checkbox" id="act-auto-level" ${save.autoLevel ? "checked" : ""} />
+          <span>Auto-leveling assist (off = manual flight)</span>
         </label>
       </div>
     `;
     overlay.classList.remove("hidden");
-    updateCornerHudVisibility();
 
     overlay.querySelector("#act-play").addEventListener("click", () => {
       SFX.unlock();
@@ -790,15 +772,14 @@
       SFX.click();
       renderShopOverlay("menu");
     });
-    overlay.querySelector("#act-hardcore").addEventListener("change", (e) => {
-      save.hardcore = e.target.checked;
+    overlay.querySelector("#act-auto-level").addEventListener("change", (e) => {
+      save.autoLevel = e.target.checked;
       persistSave();
     });
   }
 
   function renderLevelSelectOverlay() {
     game.screen = "levels";
-    updateCornerHudVisibility();
     const tiles = LEVELS.map((lvl, idx) => {
       const unlocked = idx + 1 <= save.unlocked;
       const stars = save.stars[lvl.id] || 0;
@@ -843,7 +824,6 @@
 
   function renderShopOverlay(returnTo = "menu") {
     game.screen = "shop";
-    updateCornerHudVisibility();
     const itemsHtml = UPGRADES.map((up) => {
       const lvl = save.upgrades[up.id] || 0;
       const maxed = lvl >= up.maxLevel;
@@ -940,6 +920,10 @@
         <p class="eyebrow">Flight On Hold</p>
         <h2>Paused</h2>
         <p class="subtitle">Take a breather — your shuttle is safely suspended.</p>
+        <label class="toggle-chip">
+          <input type="checkbox" id="pause-auto-level" ${save.autoLevel ? "checked" : ""} />
+          <span>Auto-leveling assist (off = manual flight)</span>
+        </label>
         <div class="btn-row">
           <button class="btn btn-primary" id="act-resume">Resume</button>
           <button class="btn btn-ghost" id="act-restart">Restart Level</button>
@@ -949,6 +933,10 @@
     `;
     overlay.classList.remove("hidden");
 
+    overlay.querySelector("#pause-auto-level").addEventListener("change", (e) => {
+      save.autoLevel = e.target.checked;
+      persistSave();
+    });
     overlay.querySelector("#act-resume").addEventListener("click", () => {
       SFX.click();
       setPaused(false);
@@ -966,7 +954,6 @@
   function renderCompleteOverlay(res) {
     game.screen = "complete";
     SFX.setThrust(0);
-    updateCornerHudVisibility();
 
     const starHtml = [1, 2, 3].map((n) => `<span class="${n <= res.stars ? "" : "dim"}">★</span>`).join("");
     const hasNext = game.levelIndex < LEVELS.length - 1;
@@ -1002,7 +989,6 @@
   function renderGameOverOverlay(bankedCoins) {
     game.screen = "gameover";
     SFX.setThrust(0);
-    updateCornerHudVisibility();
     overlay.innerHTML = `
       <div class="card compact">
         <p class="eyebrow">Hull Lost</p>
@@ -1243,7 +1229,7 @@
         const push = (1 - dist / (blastRadius + TAXI_RADIUS + 10)) * 2.1 + 0.5;
         pl.vx += Math.cos(ang) * push;
         pl.vy += Math.sin(ang) * push - 0.5;
-        damagePlayer(pl, 34, "BLAST!");
+        damagePlayer(pl, 34, "BLAST!", sideTowardSource(pl, barrel.x, barrel.y));
       }
     });
   }
@@ -1307,49 +1293,64 @@
       if (pl.flash > 0) pl.flash = Math.max(0, pl.flash - dt);
       if (pl.pickupCooldown > 0) pl.pickupCooldown = Math.max(0, pl.pickupCooldown - sec);
       if (pl.squish > 0) pl.squish = Math.max(0, pl.squish - sec * 3.8);
+      ["left", "right"].forEach((side) => {
+        const thr = pl.thrusters[side];
+        if (thr.hitFlash > 0) thr.hitFlash = Math.max(0, thr.hitFlash - dt);
+      });
 
       const hullPct = pl.hull / pl.maxHull;
+      const assisted = save.autoLevel;
 
-      // Smoke & sparks emit visibly when damaged!
-      if (hullPct < 0.65) {
+      // Smoke & sparks emit visibly when the hull or a side thruster is damaged!
+      const hurtThrusters = ["left", "right"].filter((side) => {
+        const thr = pl.thrusters[side];
+        return thr.broken || thr.hp / thr.maxHp < 0.45;
+      });
+      if (hullPct < 0.65 || hurtThrusters.length > 0) {
         pl.smokeTimer -= sec;
-        const rate = hullPct < 0.35 ? 0.065 : 0.14;
+        const bad = hullPct < 0.35 || pl.thrusters.left.broken || pl.thrusters.right.broken;
+        const rate = bad ? 0.07 : 0.14;
         if (pl.smokeTimer <= 0) {
           pl.smokeTimer = rate;
-          const sideX = pl.lostFin === "left" ? -12 : pl.lostFin === "right" ? 12 : (Math.random() - 0.5) * 10;
-          const sx = pl.x + sideX;
-          const sy = pl.y + 6;
-          emitParticles(sx, sy, 1, hullPct < 0.38 ? "#484f57" : "#7e8a94", 0.55, hullPct < 0.38 ? 4.4 : 3.2, 0.85);
-          if (hullPct < 0.38 && Math.random() < 0.55) {
+          let sx = pl.x + (Math.random() - 0.5) * 10;
+          let sy = pl.y + 6;
+          if (hurtThrusters.length > 0) {
+            const side = hurtThrusters[Math.floor(Math.random() * hurtThrusters.length)];
+            const pt = localToWorld(pl, side === "left" ? -THRUSTER_X : THRUSTER_X, THRUSTER_Y - 2);
+            sx = pt.x;
+            sy = pt.y;
+          }
+          emitParticles(sx, sy, 1, bad ? "#484f57" : "#7e8a94", 0.55, bad ? 4.2 : 3.1, 0.85);
+          if (bad && Math.random() < 0.5) {
             emitParticles(sx, sy, 1, "#ffae52", 1.8, 1.8, 0.35);
           }
         }
       }
 
-      // Restore lost fin automatically if repaired past 45%
-      if (hullPct > 0.45 && pl.lostFin) {
-        pl.lostFin = null;
-        pl.damagedSkid = false;
-        addPopup(pl.x, pl.y - 34, "FIN REPAIRED!", "#70d6ff");
-        emitParticles(pl.x, pl.y, 10, "#70d6ff", 2.0, 2.2, 0.55);
-      } else if (hullPct > 0.62 && pl.damagedSkid) {
+      if (hullPct > 0.62 && pl.damagedSkid) {
         pl.damagedSkid = false;
       }
 
       const left = keys.has(pl.controls.left);
       const right = keys.has(pl.controls.right);
       const wantThrust = keys.has(pl.controls.thrust);
-      const thrusting = wantThrust && pl.fuel > 0;
+
+      const thrustLeft = !pl.thrusters.left.broken;
+      const thrustRight = !pl.thrusters.right.broken;
+      const singleThruster = thrustLeft !== thrustRight;
+      const hasThruster = thrustLeft || thrustRight;
+      const thrusting = wantThrust && pl.fuel > 0 && hasThruster;
       pl.thrusting = thrusting;
 
-      if (save.hardcore) {
+      if (!assisted) {
+        // Manual flight (DEFAULT): real rotational inertia — you have to level the ship yourself.
         if (left) pl.angVel -= 0.008 * dt;
         if (right) pl.angVel += 0.008 * dt;
         pl.angVel *= Math.pow(0.9, dt);
+        pl.angVel = Math.max(-0.16, Math.min(0.16, pl.angVel));
         pl.angle += pl.angVel * dt;
       } else {
-        // Real momentum & inertia! Steering comes mainly from tilting + thrusting,
-        // with only a subtle nudge so changing direction takes planning.
+        // Assisted auto-leveling (optional): ship rights itself when you let go of tilt.
         const tiltSpeed = 0.04;
         const maxTilt = 0.5;
         if (left) {
@@ -1367,49 +1368,62 @@
       }
 
       if (thrusting) {
-        // Subtle slight pull wobble when missing a stabilizer fin!
-        const finWobble = pl.lostFin === "left" ? 0.008 : pl.lostFin === "right" ? -0.008 : 0;
-        pl.angle += finWobble * dt;
-        pl.vx += Math.sin(pl.angle) * stats.thrust * dt;
-        pl.vy -= Math.cos(pl.angle) * stats.thrust * dt;
-        pl.fuel = Math.max(0, pl.fuel - stats.fuelBurn * dt);
+        // Two side thrusters each give half the lift. If one breaks off, the survivor runs hot
+        // (72% total lift) but pushes from one side, so the ship constantly pulls to that side.
+        const power = singleThruster ? 0.72 : 1;
+        pl.vx += Math.sin(pl.angle) * stats.thrust * power * dt;
+        pl.vy -= Math.cos(pl.angle) * stats.thrust * power * dt;
+        pl.fuel = Math.max(0, pl.fuel - stats.fuelBurn * (singleThruster ? 0.86 : 1) * dt);
         pl.landed = false;
         pl.landedPad = null;
 
-        const nozX = pl.x - Math.sin(pl.angle) * 20;
-        const nozY = pl.y + Math.cos(pl.angle) * 20;
-        if (Math.random() < 0.78) {
+        if (singleThruster) {
+          // Left thruster gone -> only the right one fires -> nose gets pushed left (counter-clockwise).
+          const dir = thrustRight ? -1 : 1;
+          if (assisted) {
+            pl.angle = Math.max(-0.5, Math.min(0.5, pl.angle + dir * 0.017 * dt));
+          } else {
+            pl.angVel = Math.max(-0.16, Math.min(0.16, pl.angVel + dir * 0.0027 * dt));
+          }
+        }
+
+        // Exhaust wisps from each working thruster
+        ["left", "right"].forEach((side) => {
+          if (pl.thrusters[side].broken) return;
+          if (Math.random() > 0.82) return;
+          const noz = localToWorld(pl, side === "left" ? -THRUSTER_X : THRUSTER_X, THRUSTER_Y + 2);
           const spread = (Math.random() - 0.5) * 0.8;
           game.particles.push({
-            x: nozX + (Math.random() - 0.5) * 6,
-            y: nozY + (Math.random() - 0.5) * 4,
+            x: noz.x + (Math.random() - 0.5) * 4,
+            y: noz.y + (Math.random() - 0.5) * 3,
             vx: -Math.sin(pl.angle) * (2.0 + Math.random() * 1.2) + spread,
             vy: Math.cos(pl.angle) * (2.0 + Math.random() * 1.2) + Math.random() * 0.6,
-            r: 3 + Math.random() * 3.4,
+            r: 2.4 + Math.random() * 3.0,
             color: Math.random() < 0.5 ? "#ffe37f" : "#ff8c42",
-            life: 0.5 + Math.random() * 0.25,
-            maxLife: 0.75,
+            life: 0.42 + Math.random() * 0.22,
+            maxLife: 0.68,
           });
-        }
+        });
       }
 
-      // Slower low-gravity descent!
+      // Stronger gravity pulls the ship down quicker...
       if (!pl.landed) {
         pl.vy += gravity * dt;
       }
 
-      // Higher momentum / lower air drag: ship carries velocity naturally!
-      const dragX = save.hardcore ? 0.996 : 0.991;
-      const dragY = save.hardcore ? 0.995 : 0.991;
+      // ...while drag and tighter speed caps keep crashes gentler and bounces lively!
+      const dragX = assisted ? 0.992 : 0.995;
+      const dragY = assisted ? 0.993 : 0.994;
       pl.vx *= Math.pow(dragX, dt);
       pl.vy *= Math.pow(dragY, dt);
 
-      // Gentle descent terminal cap, fast enough to punish completely unbraked drops
-      const maxFall = save.hardcore ? 3.2 : 2.75;
+      const maxFall = assisted ? 2.45 : 2.7;
+      const maxRise = assisted ? 2.7 : 2.9;
+      const maxSide = assisted ? 3.0 : 3.15;
       if (pl.vy > maxFall) pl.vy = maxFall;
-      if (pl.vy < -3.2) pl.vy = -3.2;
-      if (pl.vx > 3.6) pl.vx = 3.6;
-      if (pl.vx < -3.6) pl.vx = -3.6;
+      if (pl.vy < -maxRise) pl.vy = -maxRise;
+      if (pl.vx > maxSide) pl.vx = maxSide;
+      if (pl.vx < -maxSide) pl.vx = -maxSide;
 
       pl.x += pl.vx * dt * 2.45;
       pl.y += pl.vy * dt * 2.45;
@@ -1417,16 +1431,72 @@
       const wasLanded = pl.landed;
       pl.landed = false;
       pl.landedPad = null;
+      pl.sideContact = false;
 
-      resolveTerrainCollisions(pl, wasLanded);
+      resolveTerrainCollisions(pl, wasLanded, dt, sec);
+
+      // Side-landing recovery: if the ship touches down on its side/flank it gets a short moment
+      // to roll onto its legs. Roll with your momentum and you're fine; stay stuck on your side
+      // and it scrapes the hull. High-force slams are handled directly in the collision code.
+      const legsDown = Math.cos(pl.angle) > 0.25;
+      if (legsDown || pl.landed) {
+        pl.tipTime = 0;
+        pl.tipDamaged = false;
+        pl.sideRolling = false;
+      } else if (pl.sideContact) {
+        const diff = Math.atan2(Math.sin(-pl.angle), Math.cos(-pl.angle));
+        const rollDir = Math.abs(diff) > 0.04 ? Math.sign(diff) : (pl.angVel >= 0 ? 1 : -1);
+        const hasRollMomentum =
+          pl.sideRolling || Math.abs(pl.vx) > 0.5 || Math.abs(pl.angVel) > 0.02 || pl.tipDamaged;
+        if (hasRollMomentum) {
+          if (assisted) {
+            pl.angle += rollDir * 0.055 * dt;
+            if (Math.abs(pl.angle) < 0.04) pl.angle = 0;
+          } else {
+            pl.angVel = Math.max(-0.16, Math.min(0.16, pl.angVel + rollDir * 0.009 * dt));
+          }
+        }
+        pl.tipTime += sec;
+        if (pl.tipTime > 0.4 && !pl.tipDamaged) {
+          pl.tipDamaged = true;
+          damagePlayer(pl, 14, "CRASH LANDING", sideFromTilt(pl));
+        }
+      } else {
+        pl.tipTime = Math.max(0, pl.tipTime - sec * 0.8);
+      }
+
       detectPadRest(pl, sec);
       handleCoinsAndPickups(pl, stats, dt);
       handleHazardCollisions(pl);
     });
   }
 
-  function resolveTerrainCollisions(pl, wasLanded) {
+  function localToWorld(pl, lx, ly) {
+    const c = Math.cos(pl.angle);
+    const s = Math.sin(pl.angle);
+    return { x: pl.x + lx * c - ly * s, y: pl.y + lx * s + ly * c };
+  }
+
+  function sideFromTilt(pl) {
+    const s = Math.sin(pl.angle);
+    if (s > 0.18) return "right";
+    if (s < -0.18) return "left";
+    return "both";
+  }
+
+  function sideTowardSource(pl, sx, sy) {
+    const dx = pl.x - sx;
+    const dy = pl.y - sy;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1) return "both";
+    const localX = dx * Math.cos(pl.angle) + dy * Math.sin(pl.angle);
+    if (Math.abs(localX) < dist * 0.22) return "both";
+    return localX < 0 ? "left" : "right";
+  }
+
+  function resolveTerrainCollisions(pl, wasLanded, dt, sec) {
     const rects = [...game.level.terrain, ...game.level.pads];
+    const assisted = save.autoLevel;
     let hitAnyImpact = false;
 
     for (let iter = 0; iter < 3; iter += 1) {
@@ -1455,7 +1525,7 @@
           if (impact > 0.85 && !hitAnyImpact) {
             hitAnyImpact = true;
             emitParticles(closestX, closestY, 6, "#ffe494", 2.2, 2.0, 0.45);
-            damagePlayer(pl, Math.round(impact * 12.5), "SCRAPE");
+            damagePlayer(pl, Math.round(impact * 12.5), "SCRAPE", sign < 0 ? "left" : "right");
             SFX.bump(impact / 2.5);
           }
         } else {
@@ -1465,47 +1535,108 @@
           if (onTop) {
             const impactVy = Math.abs(pl.vy);
             const impactVx = Math.abs(pl.vx);
-            const upright = Math.abs(Math.sin(pl.angle)) < (save.hardcore ? 0.3 : 0.56) && Math.cos(pl.angle) > 0.7;
+            // Legs/skids point down when the ship is within ~75° of upright -> that's a leg landing.
+            const onLegs = Math.cos(pl.angle) > 0.25;
+            const softLimit = assisted ? 0.55 : 0.5;
+            const hardLimit = assisted ? 1.85 : 1.65;
 
-            // 3-tier low-gravity landing response (more fragile to unbraked falls!):
-            // 1. Careful gentle touchdown -> NO bounce, clean settle!
-            // 2. Medium drop -> springy low-gravity BOUNCE (no hull damage!)
-            // 3. Modest-to-high unbraked drop -> bigger bounce + hull damage!
-            const softLimit = save.hardcore ? 0.42 : 0.52;
-            const bounceLimit = save.hardcore ? 1.05 : 1.32;
-
-            if (upright && impactVy <= softLimit && impactVx <= (save.hardcore ? 1.2 : 1.85)) {
-              if (!wasLanded && impactVy > 0.25) {
-                SFX.land(true);
-                pl.squish = Math.max(pl.squish, Math.min(0.45, impactVy * 0.7));
-                emitParticles(pl.x, rect.y, 4, "rgba(220,238,245,0.65)", 1.0, 2.4, 0.4);
+            if (onLegs) {
+              // 1) Graceful touchdown on one or both legs -> clean settle, NEVER any fall damage.
+              if (impactVy <= softLimit && impactVx <= (assisted ? 1.9 : 1.6)) {
+                if (!wasLanded && impactVy > 0.25) {
+                  SFX.land(true);
+                  pl.squish = Math.max(pl.squish, Math.min(0.45, impactVy * 0.7));
+                  emitParticles(pl.x, rect.y, 4, "rgba(220,238,245,0.65)", 1.0, 2.4, 0.4);
+                }
+                pl.vy = 0;
+                pl.vx *= 0.72;
+                pl.angle *= 0.65;
+                pl.angVel = 0;
+                pl.landed = true;
+                if (rect.id) pl.landedPad = rect.id;
+              } else if (impactVy <= hardLimit) {
+                // 2) Medium drop on the legs -> light springy bounce, NO damage even if tilted a bit.
+                if (!hitAnyImpact) {
+                  hitAnyImpact = true;
+                  const bounceRatio = 0.58 + Math.min(0.14, Math.max(0, impactVy - softLimit) * 0.09);
+                  pl.vy = -Math.max(0.5, impactVy * bounceRatio);
+                  pl.vx *= 0.86;
+                  pl.angle *= 0.86;
+                  pl.angVel *= 0.7;
+                  pl.squish = Math.min(1, 0.5 + impactVy * 0.24);
+                  SFX.bounce(impactVy / hardLimit);
+                  emitParticles(pl.x, rect.y, 6, "rgba(225,240,245,0.7)", 1.6, 2.5, 0.48);
+                } else {
+                  pl.vy = -Math.max(0.4, impactVy * 0.55);
+                }
+                pl.landed = false;
+                pl.landedPad = null;
+              } else {
+                // 3) Very high-force slam from a big drop -> big bounce + damage to that side's thruster.
+                if (!hitAnyImpact) {
+                  hitAnyImpact = true;
+                  pl.vy = -Math.max(0.75, impactVy * 0.5);
+                  pl.vx *= 0.78;
+                  pl.squish = 1;
+                  pl.angVel *= 0.6;
+                  SFX.land(false);
+                  emitParticles(pl.x, rect.y, 10, "#ffbf6b", 2.6, 2.5, 0.55);
+                  damagePlayer(
+                    pl,
+                    Math.max(12, Math.round((impactVy - hardLimit) * 22 + Math.max(0, impactVx - 2.0) * 6)),
+                    "HARD LANDING",
+                    sideFromTilt(pl),
+                  );
+                } else {
+                  pl.vy = -Math.max(0.6, impactVy * 0.45);
+                }
+                pl.landed = false;
+                pl.landedPad = null;
               }
-              pl.vy = 0;
-              pl.vx *= 0.72;
-              pl.angle *= 0.65;
-              pl.angVel = 0;
-              pl.landed = true;
-              if (rect.id) pl.landedPad = rect.id;
-            } else if (upright && impactVy <= bounceLimit && !hitAnyImpact) {
-              // Fun low-gravity springy bounce!
-              hitAnyImpact = true;
-              const bounceRatio = 0.52 + Math.min(0.14, (impactVy - softLimit) * 0.1);
-              pl.vy = -Math.max(0.48, impactVy * bounceRatio);
-              pl.vx *= 0.84;
-              pl.angle *= 0.78;
-              pl.squish = Math.min(1, 0.55 + impactVy * 0.25);
+            } else {
+              // Flank / nose / roof contact: springy bounce; damage only on a hard slam or if the
+              // ship just lies there on its side without rolling onto its legs (timer in updatePlayers).
+              pl.sideContact = true;
+              if (Math.abs(pl.vx) > 0.5 || Math.abs(pl.angVel) > 0.02) pl.sideRolling = true;
+              if (impactVy > hardLimit && !hitAnyImpact) {
+                hitAnyImpact = true;
+                const diffH = Math.atan2(Math.sin(-pl.angle), Math.cos(-pl.angle));
+                const rollDirH = Math.abs(diffH) > 0.04 ? Math.sign(diffH) : (pl.angVel >= 0 ? 1 : -1);
+                pl.vy = -Math.max(0.65, impactVy * 0.45);
+                pl.vx *= 0.75;
+                pl.squish = 1;
+                pl.angVel = Math.max(-0.16, Math.min(0.16, pl.angVel + rollDirH * 0.05));
+                SFX.land(false);
+                emitParticles(pl.x, rect.y, 10, "#ffbf6b", 2.6, 2.5, 0.55);
+                damagePlayer(
+                  pl,
+                  Math.max(12, Math.round((impactVy - hardLimit) * 24 + impactVx * 4)),
+                  "HARD LANDING",
+                  sideFromTilt(pl),
+                );
+              } else if (impactVy > softLimit && !hitAnyImpact) {
+                // Springy flank bounce on a medium hit
+                hitAnyImpact = true;
+                const sideBounce = 0.5 + Math.min(0.14, Math.max(0, impactVy) * 0.08);
+                pl.vy = -Math.max(0.42, impactVy * sideBounce);
+                pl.vx *= 0.86;
+                pl.squish = Math.min(1, 0.5 + impactVy * 0.24);
+                SFX.bounce(0.5);
+                emitParticles(pl.x, rect.y, 5, "rgba(225,240,245,0.6)", 1.4, 2.3, 0.42);
+              } else {
+                // Low-speed flank touchdown: settle onto the side instead of endlessly jittering.
+                // The ship then has a short moment (tipTime) to roll onto its legs before scraping.
+                if (!hitAnyImpact && impactVy > 0.2) {
+                  hitAnyImpact = true;
+                  pl.squish = Math.max(pl.squish, Math.min(0.4, impactVy * 0.5));
+                  SFX.bounce(0.25);
+                  emitParticles(pl.x, rect.y, 4, "rgba(225,240,245,0.5)", 1.1, 2.2, 0.38);
+                }
+                pl.vy = 0;
+                pl.vx *= 0.9;
+              }
               pl.landed = false;
               pl.landedPad = null;
-              SFX.bounce(impactVy / bounceLimit);
-              emitParticles(pl.x, rect.y, 6, "rgba(225,240,245,0.7)", 1.6, 2.5, 0.48);
-            } else if (!hitAnyImpact) {
-              hitAnyImpact = true;
-              pl.vy = -Math.max(0.7, Math.abs(pl.vy) * 0.48);
-              pl.vx *= 0.7;
-              pl.squish = 1;
-              emitParticles(pl.x, rect.y, 10, "#ffbf6b", 2.6, 2.5, 0.55);
-              SFX.land(false);
-              damagePlayer(pl, Math.max(12, Math.round(impactVy * 14 + impactVx * 6)), "HARD LANDING");
             }
           } else {
             const impact = Math.abs(pl.vy);
@@ -1513,7 +1644,7 @@
             if (impact > 0.9 && !hitAnyImpact) {
               hitAnyImpact = true;
               emitParticles(closestX, closestY, 6, "#ffe494", 2.0, 2.0, 0.45);
-              damagePlayer(pl, Math.round(impact * 12), "BUMP");
+              damagePlayer(pl, Math.round(impact * 12), "BUMP", sideFromTilt(pl));
               SFX.bump(impact / 2.5);
             }
           }
@@ -1557,6 +1688,8 @@
       pl.hull = Math.min(pl.maxHull, pl.hull + 24 * sec);
       if (Math.random() < 0.28) emitParticles(pl.x + (Math.random() - 0.5) * 18, pad.y - 2, 1, "#70d6ff", 0.9, 2.0, 0.45);
     }
+    // Repair pads also patch up any intact (not broken-off) thrusters
+    if (pad.repair) repairThrusters(pl, 18 * sec);
 
     // Deliver passenger -> alien walks into the pad's home!
     if (pl.passenger && pl.passenger.destPad === pad.id) {
@@ -1572,6 +1705,7 @@
 
       pl.fuel = Math.min(pl.maxFuel, pl.fuel + pl.maxFuel * 0.14);
       pl.hull = Math.min(pl.maxHull, pl.hull + 10);
+      repairThrusters(pl, 8);
       pl.pickupCooldown = 0.45;
 
       const house = getHouseForPad(pad.id);
@@ -1649,6 +1783,7 @@
           emitParticles(p.x, p.y, 10, "#ffd452", 2.1, 2.4, 0.6);
         } else if (p.type === "repair") {
           pl.hull = Math.min(pl.maxHull, pl.hull + pl.maxHull * 0.55);
+          repairThrusters(pl, pl.thrusters.left.maxHp * 0.55);
           addPopup(p.x, p.y - 14, "+HULL", "#5de0b2");
           emitParticles(p.x, p.y, 10, "#5de0b2", 2.1, 2.4, 0.6);
         } else if (p.type === "shield") {
@@ -1677,7 +1812,7 @@
         m.dir *= -1;
         game.explosions.push({ x: m.x, y: m.y, radius: 42, life: 0.9, maxLife: 0.9, color: "#ff7a4f" });
         emitParticles(m.x, m.y, 14, "#ff9955", 3.1, 2.6, 0.6);
-        damagePlayer(pl, 28, "MISSILE!");
+        damagePlayer(pl, 28, "MISSILE!", sideTowardSource(pl, m.x, m.y));
       }
     });
 
@@ -1686,7 +1821,7 @@
       if (Math.hypot(pl.x - r.x, pl.y - r.y) < TAXI_RADIUS + r.radius) {
         r.dead = true;
         emitParticles(r.x, r.y, 12, "#97a9b6", 2.8, 2.8, 0.65);
-        damagePlayer(pl, 22, "ROCK!");
+        damagePlayer(pl, 22, "ROCK!", sideTowardSource(pl, r.x, r.y));
       }
     });
 
@@ -1721,28 +1856,62 @@
     }
   }
 
-  function detachFin(pl) {
-    if (pl.lostFin) return;
-    const side = Math.random() < 0.5 ? "left" : "right";
-    pl.lostFin = side;
+  function breakThruster(pl, side) {
+    const thr = pl.thrusters[side];
+    if (thr.broken) return;
+    thr.broken = true;
+    thr.hp = 0;
     const dir = side === "left" ? -1 : 1;
+    const pt = localToWorld(pl, dir * THRUSTER_X, THRUSTER_Y - 3);
     game.debris.push({
-      x: pl.x + dir * 14,
-      y: pl.y + 4,
-      vx: pl.vx + dir * (1.8 + Math.random() * 1.1),
-      vy: pl.vy - 1.5 - Math.random(),
+      x: pt.x,
+      y: pt.y,
+      vx: pl.vx + dir * (1.6 + Math.random() * 1.0),
+      vy: pl.vy - 1.6 - Math.random(),
       rot: pl.angle,
-      rotVel: dir * (0.14 + Math.random() * 0.1),
+      rotVel: dir * (0.16 + Math.random() * 0.1),
       color: pl.skin.body,
       side: dir,
       life: 2.2,
     });
-    emitParticles(pl.x + dir * 14, pl.y + 4, 10, "#ffba61", 2.8, 2.4, 0.6);
-    addPopup(pl.x, pl.y - 44, "THRUSTER LOST!", "#ff7c87");
+    emitParticles(pt.x, pt.y, 12, "#ffba61", 2.8, 2.4, 0.6);
+    emitParticles(pt.x, pt.y, 7, "#5c6b76", 2.0, 2.6, 0.7);
+    SFX.thrusterBreak();
+    game.shake = Math.max(game.shake, 6);
+    addPopup(pl.x, pl.y - 44, side === "left" ? "LEFT THRUSTER LOST!" : "RIGHT THRUSTER LOST!", "#ff7c87");
   }
 
-  function damagePlayer(pl, amount, label = "") {
-    if (pl.respawnTimer > 0 || pl.invuln > 0) return;
+  function damageThrusters(pl, amount, side = "both") {
+    if (amount <= 0) return;
+    const sides = side === "left" || side === "right" ? [side] : ["left", "right"];
+    const share = sides.length === 1 ? THRUSTER_HIT_SHARE : 0.5;
+    sides.forEach((s) => {
+      const thr = pl.thrusters[s];
+      if (thr.broken) return;
+      const dmg = Math.max(2, Math.round(amount * share));
+      thr.hp = Math.max(0, thr.hp - dmg);
+      thr.hitFlash = 7;
+      if (thr.hp <= 0) breakThruster(pl, s);
+    });
+    // Losing both thrusters leaves the shuttle helpless -> it breaks up
+    if (pl.hull > 0 && pl.lives > 0 && pl.thrusters.left.broken && pl.thrusters.right.broken) {
+      pl.hull = 0;
+      addPopup(pl.x, pl.y - 58, "NO THRUSTERS!", "#ff7c87");
+      destroyPlayer(pl);
+    }
+  }
+
+  function repairThrusters(pl, amount) {
+    if (amount <= 0) return;
+    ["left", "right"].forEach((side) => {
+      const thr = pl.thrusters[side];
+      if (thr.broken) return; // broken-off thrusters only come back with a fresh ship
+      thr.hp = Math.min(thr.maxHp, thr.hp + amount);
+    });
+  }
+
+  function damagePlayer(pl, amount, label = "", side = "both") {
+    if (pl.respawnTimer > 0 || pl.invuln > 0 || pl.exited) return;
 
     if (pl.shield) {
       pl.shield = false;
@@ -1766,21 +1935,21 @@
     if (hullPct < 0.6 && !pl.damagedSkid) {
       pl.damagedSkid = true;
     }
-    if (hullPct < 0.38 && hullPct > 0 && !pl.lostFin) {
-      detachFin(pl);
-    }
 
     if (pl.hull <= 0) {
       pl.hull = 0;
       destroyPlayer(pl);
+      return;
     }
+    // Hits also chew through the thruster on the struck side
+    damageThrusters(pl, scaled, side);
   }
 
   function destroyPlayer(pl) {
     game.explosions.push({ x: pl.x, y: pl.y, radius: 74, life: 1, maxLife: 1, color: "#ff7f3c" });
     emitParticles(pl.x, pl.y, 26, "#ffaa4f", 4.0, 3.4, 0.85);
     emitParticles(pl.x, pl.y, 14, pl.skin.body, 3.2, 2.6, 0.75);
-    // Scatter both fins on full destruction
+    // Scatter both thruster pods on full destruction
     [-1, 1].forEach((dir) => {
       game.debris.push({
         x: pl.x + dir * 12,
@@ -1837,9 +2006,20 @@
     pl.hull = pl.maxHull;
     pl.fuel = pl.maxFuel;
     pl.invuln = 2.0;
+    pl.respawnTimer = 0;
     pl.landed = false;
     pl.landedPad = null;
-    pl.lostFin = null;
+    // Fresh shuttle comes with both side thrusters restored
+    ["left", "right"].forEach((side) => {
+      const thr = pl.thrusters[side];
+      thr.hp = thr.maxHp;
+      thr.broken = false;
+      thr.hitFlash = 0;
+    });
+    pl.sideContact = false;
+    pl.sideRolling = false;
+    pl.tipTime = 0;
+    pl.tipDamaged = false;
     pl.damagedSkid = false;
     pl.squish = 0;
     addPopup(pl.x, pl.y - 30, `${pl.lives} ${pl.lives === 1 ? "LIFE" : "LIVES"} LEFT`, "#70d6ff");
@@ -1996,47 +2176,7 @@
     return `${mins}:${String(secs).padStart(2, "0")}`;
   }
 
-  function renderLivesHtml(lives, maxLives = 3) {
-    return Array.from({ length: maxLives }, (_, i) =>
-      `<span class="life-icon ${i < lives ? "" : "lost"}">♥</span>`,
-    ).join("");
-  }
-
-  function updatePlayerCornerHud(pl, prefix, key) {
-    const fPct = Math.round(Math.max(0, Math.min(100, (pl.fuel / pl.maxFuel) * 100)));
-    const hPct = Math.round(Math.max(0, Math.min(100, (pl.hull / pl.maxHull) * 100)));
-    hudRefs[`${prefix}Fuel`].style.width = `${fPct}%`;
-    hudRefs[`${prefix}Fuel`].classList.toggle("low", fPct < 25);
-
-    hudRefs[`${prefix}Hull`].style.width = `${hPct}%`;
-    hudRefs[`${prefix}Hull`].classList.toggle("low", hPct < 35);
-
-    const maxLives = Math.max(3, pl.lives);
-    const livesKey = `l${pl.lives}/${maxLives}`;
-    if (lastLivesKey[key] !== livesKey) {
-      lastLivesKey[key] = livesKey;
-      hudRefs[`${prefix}Lives`].innerHTML = renderLivesHtml(pl.lives, maxLives);
-    }
-
-    // Cargo dot lights up in the alien's colour while carrying a passenger
-    const cargoEl = hudRefs[`${prefix}Cargo`];
-    if (pl.lives > 0 && pl.passenger && !pl.exited) {
-      cargoEl.classList.remove("hidden");
-      cargoEl.classList.add("active");
-      cargoEl.style.background = pl.passenger.palette.body;
-      cargoEl.style.color = pl.passenger.palette.body;
-      cargoEl.title = "Alien aboard — follow the beacon to drop off";
-    } else {
-      cargoEl.classList.add("hidden");
-      cargoEl.classList.remove("active");
-      cargoEl.title = "";
-    }
-  }
-
   function updateHudDom() {
-    const [p1, p2] = game.players;
-    if (p1) updatePlayerCornerHud(p1, "p1", "p1");
-    if (game.coopJoined && p2) updatePlayerCornerHud(p2, "p2", "p2");
     hudRefs.goal.textContent = `${game.runDeliveries}/${game.level.goal}`;
     hudRefs.time.textContent = formatTime(game.elapsed);
     hudRefs.coins.textContent = `${game.runCoins}`;
@@ -2077,6 +2217,9 @@
     drawDiegeticArrows();
 
     ctx.restore();
+
+    // Compact corner gauges are drawn on the game screen itself (not affected by screen shake)
+    if (game.screen === "playing" || game.screen === "paused") drawHud();
   }
 
   function drawBackdrop(theme) {
@@ -3158,6 +3301,7 @@
       if (pl.invuln > 0 && Math.floor(game.animTime * 16) % 2 === 0) return;
 
       const hullPct = pl.hull / pl.maxHull;
+      const aliveEngines = (pl.thrusters.left.broken ? 0 : 1) + (pl.thrusters.right.broken ? 0 : 1);
 
       ctx.save();
       ctx.translate(pl.x, pl.y);
@@ -3172,88 +3316,149 @@
 
       ctx.rotate(pl.angle);
 
-      // Thruster flame pointing strictly down in local space
+      // Twin side-thruster flames (each working thruster burns on its own)
       if (pl.thrusting && game.screen === "playing") {
-        // Sputter slightly when badly damaged!
-        const sputter = hullPct < 0.35 && Math.random() < 0.28 ? 0.55 : 1;
-        const flameLen = (15 + Math.random() * 13) * sputter;
-        ctx.fillStyle = "#ff8533";
+        ["left", "right"].forEach((side) => {
+          const thr = pl.thrusters[side];
+          if (thr.broken) return;
+          const thrPct = thr.hp / thr.maxHp;
+          const sputter =
+            ((thrPct < 0.35 && Math.random() < 0.3) || (hullPct < 0.35 && Math.random() < 0.22)) ? 0.55 : 1;
+          // A lone surviving thruster burns hotter and longer
+          const soloBoost = aliveEngines === 1 ? 1.28 : 1;
+          const flameLen = (15 + Math.random() * 13) * sputter * soloBoost;
+          const fx = side === "left" ? -THRUSTER_X : THRUSTER_X;
+          const halfW = aliveEngines === 1 ? 4.4 : 3.8;
+          const baseY = 16;
+
+          ctx.fillStyle = "#ff8533";
+          ctx.beginPath();
+          ctx.moveTo(fx - halfW, baseY);
+          ctx.lineTo(fx, baseY + flameLen);
+          ctx.lineTo(fx + halfW, baseY);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.fillStyle = "#fff19e";
+          ctx.beginPath();
+          ctx.moveTo(fx - halfW * 0.5, baseY);
+          ctx.lineTo(fx, baseY + flameLen * 0.62);
+          ctx.lineTo(fx + halfW * 0.5, baseY);
+          ctx.closePath();
+          ctx.fill();
+        });
+      }
+
+      // Two side-mounted thruster pods (each takes damage and can break off on its own!)
+      ["left", "right"].forEach((side) => {
+        const dir = side === "left" ? -1 : 1;
+        const thr = pl.thrusters[side];
+        const thrPct = thr.hp / thr.maxHp;
+        const px = dir * THRUSTER_X;
+        const flash = thr.hitFlash > 0;
+
+        if (thr.broken) {
+          // Charred mounting stub where the thruster used to be
+          ctx.fillStyle = "#2b1d1b";
+          ctx.beginPath();
+          ctx.roundRect(px - 4.4, 5, 8.8, 8, [2, 2, 3, 3]);
+          ctx.fill();
+          ctx.fillStyle = "#15100f";
+          ctx.beginPath();
+          ctx.moveTo(px - 4, 12);
+          ctx.lineTo(px - 1.6, 16.4);
+          ctx.lineTo(px + 1.6, 13.4);
+          ctx.lineTo(px + 4.2, 15.4);
+          ctx.lineTo(px + 4.2, 12);
+          ctx.closePath();
+          ctx.fill();
+          if ((game.animTime * 1.7 + (side === "left" ? 0 : 0.5)) % 1 < 0.32) {
+            ctx.fillStyle = "rgba(255, 170, 80, 0.85)";
+            ctx.beginPath();
+            ctx.arc(px + dir * 1.4, 13.4, 1.6, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          return;
+        }
+
+        // Pod body
+        ctx.fillStyle = flash ? "#ffffff" : "#35506a";
         ctx.beginPath();
-        ctx.moveTo(-7, 13);
-        ctx.lineTo(0, 13 + flameLen);
-        ctx.lineTo(7, 13);
+        ctx.roundRect(px - 4.6, 2.5, 9.2, 12.4, [3.5, 3.5, 2, 2]);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(8, 18, 28, 0.65)";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+
+        // Pod highlight strip
+        ctx.fillStyle = flash ? "#ffffff" : "rgba(180, 220, 245, 0.35)";
+        ctx.fillRect(px - 2.8, 4, 1.8, 8);
+
+        // Nozzle
+        ctx.fillStyle = flash ? "#ffffff" : "#1d2c3a";
+        ctx.beginPath();
+        ctx.moveTo(px - 3.6, 14.4);
+        ctx.lineTo(px + 3.6, 14.4);
+        ctx.lineTo(px + 4.4, 17.6);
+        ctx.lineTo(px - 4.4, 17.6);
         ctx.closePath();
         ctx.fill();
 
-        ctx.fillStyle = "#fff19e";
-        ctx.beginPath();
-        ctx.moveTo(-4, 13);
-        ctx.lineTo(0, 13 + flameLen * 0.62);
-        ctx.lineTo(4, 13);
-        ctx.closePath();
-        ctx.fill();
-      }
+        // Colored band matching the ship
+        ctx.fillStyle = flash ? "#ffffff" : pl.skin.body;
+        ctx.fillRect(px - 4.6, 9.6, 9.2, 2.1);
+
+        // Damage cues: cracks when hurt, blinking warning light when close to breaking
+        if (thrPct < 0.6) {
+          ctx.strokeStyle = thrPct < 0.3 ? "#ff8b4a" : "rgba(20, 14, 14, 0.82)";
+          ctx.lineWidth = 1.3;
+          ctx.beginPath();
+          ctx.moveTo(px - 2.4, 4.6);
+          ctx.lineTo(px + 0.6, 7.2);
+          ctx.lineTo(px - 1.2, 9.2);
+          ctx.stroke();
+        }
+        if (thrPct < 0.34) {
+          const warn = 0.5 + 0.5 * Math.sin(game.animTime * 16 + dir);
+          ctx.fillStyle = `rgba(255, 96, 72, ${0.4 + warn * 0.6})`;
+          ctx.beginPath();
+          ctx.arc(px + dir * 1.8, 4.3, 1.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      });
 
       // Springy landing skids (compress vertically on bounce!)
-      const skidY = 17 - pl.squish * 4.5;
-      const leftBend = pl.damagedSkid ? 3.5 : 0;
+      const skidY = 18.5 - pl.squish * 4.5;
+      const leftBend = pl.damagedSkid ? 3.2 : 0;
       ctx.strokeStyle = "#b8d2e3";
-      ctx.lineWidth = 2.6;
+      ctx.lineWidth = 2.5;
       ctx.lineCap = "round";
       ctx.beginPath();
-      ctx.moveTo(-10, 9);
-      ctx.lineTo(-14 - leftBend, skidY);
-      ctx.moveTo(-17 - leftBend, skidY + (pl.damagedSkid ? 1.5 : 0));
-      ctx.lineTo(-9 - leftBend * 0.5, skidY);
-      ctx.moveTo(10, 9);
-      ctx.lineTo(14, skidY);
-      ctx.moveTo(9, skidY);
+      ctx.moveTo(-15, 12.5);
+      ctx.lineTo(-17 - leftBend, skidY);
+      ctx.moveTo(-22 - leftBend, skidY + (pl.damagedSkid ? 1.4 : 0));
+      ctx.lineTo(-12 - leftBend * 0.5, skidY);
+      ctx.moveTo(15, 12.5);
       ctx.lineTo(17, skidY);
+      ctx.moveTo(12, skidY);
+      ctx.lineTo(22, skidY);
       ctx.stroke();
-
-      // Left stabilizer fin (or charred broken stub if lost!)
-      if (pl.lostFin === "left") {
-        ctx.fillStyle = "#2b1d1b";
-        ctx.fillRect(-14, 6, 4, 4);
-      } else {
-        ctx.fillStyle = pl.flash > 0 ? "#ffffff" : "#254057";
-        ctx.beginPath();
-        ctx.moveTo(-12, -2);
-        ctx.lineTo(-20, 11);
-        ctx.lineTo(-10, 11);
-        ctx.closePath();
-        ctx.fill();
-      }
-
-      // Right stabilizer fin (or charred broken stub if lost!)
-      if (pl.lostFin === "right") {
-        ctx.fillStyle = "#2b1d1b";
-        ctx.fillRect(10, 6, 4, 4);
-      } else {
-        ctx.fillStyle = pl.flash > 0 ? "#ffffff" : "#254057";
-        ctx.beginPath();
-        ctx.moveTo(12, -2);
-        ctx.lineTo(20, 11);
-        ctx.lineTo(10, 11);
-        ctx.closePath();
-        ctx.fill();
-      }
 
       // Main upright rocket shuttle hull
       ctx.fillStyle = pl.flash > 0 ? "#ffffff" : pl.skin.body;
       ctx.beginPath();
       ctx.moveTo(0, -21);
-      ctx.quadraticCurveTo(13, -8, 13, 10);
-      ctx.lineTo(8, 14);
-      ctx.lineTo(-8, 14);
-      ctx.lineTo(-13, 10);
-      ctx.quadraticCurveTo(-13, -8, 0, -21);
+      ctx.quadraticCurveTo(11.5, -8, 11.5, 9);
+      ctx.lineTo(7, 13);
+      ctx.lineTo(-7, 13);
+      ctx.lineTo(-11.5, 9);
+      ctx.quadraticCurveTo(-11.5, -8, 0, -21);
       ctx.closePath();
       ctx.fill();
 
       // Racing stripe
       ctx.fillStyle = pl.skin.stripe;
-      ctx.fillRect(-12, 4, 24, 4);
+      ctx.fillRect(-10.5, 4, 21, 4);
 
       // Visible progressive damage: scorch marks & cracks!
       if (hullPct < 0.78) {
@@ -3267,21 +3472,21 @@
 
         ctx.fillStyle = "rgba(28, 22, 20, 0.36)";
         ctx.beginPath();
-        ctx.ellipse(6, 7, 5, 3, 0.4, 0, Math.PI * 2);
+        ctx.ellipse(5, 7, 4.5, 2.8, 0.4, 0, Math.PI * 2);
         ctx.fill();
       }
       if (hullPct < 0.5) {
         ctx.strokeStyle = "rgba(20, 12, 12, 0.85)";
         ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.moveTo(7, -12);
+        ctx.moveTo(6, -12);
         ctx.lineTo(3, -5);
-        ctx.lineTo(8, 1);
+        ctx.lineTo(7, 1);
         ctx.stroke();
 
         ctx.fillStyle = "rgba(22, 16, 16, 0.48)";
         ctx.beginPath();
-        ctx.ellipse(-6, 5, 5.5, 4, -0.3, 0, Math.PI * 2);
+        ctx.ellipse(-5, 5, 5, 3.6, -0.3, 0, Math.PI * 2);
         ctx.fill();
       }
 
@@ -3376,6 +3581,254 @@
       if (!dest) return;
       drawShipPointer(pl, dest.x + dest.w / 2, dest.y, "#ffe67a");
     });
+  }
+
+  // ---------- On-canvas player HUD (compact corner gauges) ----------
+  const HUD_CARD_W = 226;
+  const HUD_CARD_H = 44;
+  const HUD_MARGIN = 12;
+  const HUD_TOP = 10;
+
+  function drawHudHeart(x, y, s, filled) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+    ctx.beginPath();
+    ctx.moveTo(0, 0.92);
+    ctx.bezierCurveTo(-1.35, 0.12, -1.35, -1.05, -0.62, -1.05);
+    ctx.bezierCurveTo(-0.25, -1.05, 0, -0.75, 0, -0.46);
+    ctx.bezierCurveTo(0, -0.75, 0.25, -1.05, 0.62, -1.05);
+    ctx.bezierCurveTo(1.35, -1.05, 1.35, 0.12, 0, 0.92);
+    ctx.closePath();
+    ctx.fillStyle = filled ? "#ff6b7b" : "rgba(255, 255, 255, 0.17)";
+    ctx.fill();
+    if (filled) {
+      ctx.strokeStyle = "rgba(255, 220, 226, 0.75)";
+      ctx.lineWidth = 0.18;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawHudFuelIcon(x, y, size) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = "#ffd95e";
+    ctx.beginPath();
+    ctx.moveTo(0, -size * 0.58);
+    ctx.bezierCurveTo(size * 0.56, -size * 0.02, size * 0.52, size * 0.54, 0, size * 0.54);
+    ctx.bezierCurveTo(-size * 0.52, size * 0.54, -size * 0.56, -size * 0.02, 0, -size * 0.58);
+    ctx.fill();
+    ctx.fillStyle = "rgba(255, 255, 255, 0.6)";
+    ctx.beginPath();
+    ctx.arc(-size * 0.17, size * 0.16, size * 0.13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawHudHullIcon(x, y, size) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = "#74efc3";
+    ctx.beginPath();
+    ctx.moveTo(0, -size * 0.58);
+    ctx.lineTo(size * 0.52, -size * 0.3);
+    ctx.lineTo(size * 0.44, size * 0.22);
+    ctx.lineTo(0, size * 0.58);
+    ctx.lineTo(-size * 0.44, size * 0.22);
+    ctx.lineTo(-size * 0.52, -size * 0.3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = "rgba(6, 26, 32, 0.55)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, -size * 0.3);
+    ctx.lineTo(0, size * 0.32);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawHudBar(x, y, w, h, pct, color, low) {
+    ctx.save();
+    ctx.fillStyle = "rgba(0, 0, 0, 0.56)";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.2)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, h / 2);
+    ctx.fill();
+    ctx.stroke();
+    const fillW = Math.max(0, Math.min(1, pct)) * (w - 2);
+    if (fillW > 0.5) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(x + 1, y + 1, w - 2, h - 2, (h - 2) / 2);
+      ctx.clip();
+      if (low) ctx.globalAlpha = 0.65 + 0.35 * Math.sin(game.animTime * 12);
+      ctx.fillStyle = color;
+      ctx.fillRect(x + 1, y + 1, fillW, h - 2);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.28)";
+      ctx.fillRect(x + 1, y + 1.5, fillW, Math.max(1.5, (h - 2) * 0.35));
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function drawPlayerHudCard(pl, x, y) {
+    const W = HUD_CARD_W;
+    const H = HUD_CARD_H;
+    const isP1 = pl.id === 1;
+    const accent = isP1 ? "#70d6ff" : "#ff86a8";
+
+    ctx.save();
+    ctx.fillStyle = "rgba(6, 18, 30, 0.74)";
+    ctx.strokeStyle = isP1 ? "rgba(112, 214, 255, 0.45)" : "rgba(255, 134, 168, 0.48)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(x, y, W, H, 10);
+    ctx.fill();
+    ctx.stroke();
+
+    // Top row: indicator dot, name, lives (hearts), cargo dot
+    const row1 = y + 14;
+    ctx.save();
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 7;
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.arc(x + 14, row1, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.font = "900 10px 'Trebuchet MS', sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = isP1 ? "#c9efff" : "#ffd3df";
+    ctx.fillText(pl.name, x + 22, row1 + 0.5);
+
+    const maxLives = Math.max(3, pl.lives);
+    for (let i = 0; i < maxLives; i += 1) {
+      drawHudHeart(x + 52 + i * 13, row1, 4.3, i < pl.lives);
+    }
+
+    // Cargo indicator: faint empty ring normally, glowing alien-colour dot while carrying
+    const cargoX = x + W - 15;
+    if (pl.lives > 0 && pl.passenger && !pl.exited) {
+      ctx.save();
+      ctx.shadowColor = pl.passenger.palette.body;
+      ctx.shadowBlur = 9;
+      ctx.fillStyle = pl.passenger.palette.body;
+      ctx.beginPath();
+      ctx.arc(cargoX, row1, 4.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.arc(cargoX, row1, 4.6, 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(cargoX, row1, 3.6, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Bottom row: fuel droplet + gauge, hull shield + gauge
+    const row2 = y + 32;
+    const fPct = Math.max(0, Math.min(1, pl.fuel / pl.maxFuel));
+    const hPct = Math.max(0, Math.min(1, pl.hull / pl.maxHull));
+
+    drawHudFuelIcon(x + 15, row2, 9.5);
+    drawHudBar(x + 25, row2 - 3.5, 76, 7, fPct, fPct < 0.25 ? "#ff5e6c" : "#ffd452", fPct < 0.25);
+
+    drawHudHullIcon(x + 114, row2, 10);
+    drawHudBar(x + 124, row2 - 3.5, 87, 7, hPct, hPct < 0.35 ? "#ff5e6c" : "#5de0b2", hPct < 0.35);
+
+    if (pl.exited) {
+      ctx.font = "800 9px 'Trebuchet MS', sans-serif";
+      ctx.textAlign = "right";
+      ctx.fillStyle = "#d7c4ff";
+      ctx.fillText("ESCAPED", x + W - 24, row1 + 0.5);
+    }
+
+    ctx.restore();
+  }
+
+  function drawJoinHudCard(x, y) {
+    const W = HUD_CARD_W;
+    const H = HUD_CARD_H;
+    const pulse = 0.5 + 0.5 * Math.sin(game.animTime * 4.2);
+
+    ctx.save();
+    ctx.fillStyle = `rgba(30, 15, 28, ${0.72 + pulse * 0.08})`;
+    ctx.strokeStyle = `rgba(255, 134, 168, ${0.5 + pulse * 0.42})`;
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.roundRect(x, y, W, H, 10);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.font = "800 11px 'Trebuchet MS', sans-serif";
+    const label = "P2 · Press";
+    const tail = "to Join Co-op";
+    const lw = ctx.measureText(label).width;
+    const tw = ctx.measureText(tail).width;
+    const keyW = 20;
+    const dotW = 13;
+    const gap = 5;
+    const total = dotW + lw + gap + keyW + gap + tw;
+    let cx = x + (W - total) / 2;
+    const cy = y + H / 2;
+
+    ctx.save();
+    ctx.shadowColor = "#ff86a8";
+    ctx.shadowBlur = 8;
+    ctx.fillStyle = "#ff86a8";
+    ctx.beginPath();
+    ctx.arc(cx + 4, cy, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    cx += dotW;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#ffd6e2";
+    ctx.fillText(label, cx, cy + 0.5);
+    cx += lw + gap;
+
+    // Keycap W
+    ctx.fillStyle = `rgba(255, 134, 168, ${0.24 + pulse * 0.2})`;
+    ctx.strokeStyle = "rgba(255, 176, 200, 0.95)";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(cx, cy - 10, keyW, 20, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#fff2f6";
+    ctx.font = "900 12px 'Trebuchet MS', sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("W", cx + keyW / 2, cy + 0.8);
+    cx += keyW + gap;
+
+    ctx.font = "800 11px 'Trebuchet MS', sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#ffd6e2";
+    ctx.fillText(tail, cx, cy + 0.5);
+    ctx.restore();
+  }
+
+  function drawHud() {
+    const [p1, p2] = game.players;
+    if (p1) drawPlayerHudCard(p1, HUD_MARGIN, HUD_TOP);
+    const rightX = WORLD.width - HUD_MARGIN - HUD_CARD_W;
+    if (game.coopJoined && p2) {
+      drawPlayerHudCard(p2, rightX, HUD_TOP);
+    } else {
+      drawJoinHudCard(rightX, HUD_TOP);
+    }
   }
 
   function drawParticles() {
