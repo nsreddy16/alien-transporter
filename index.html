@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Alien Transporter</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="top-bar">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <h1>Alien Transporter</h1>
+          <span class="level-badge" id="level-badge">Level 1</span>
+        </div>
+
+        <div class="hud-strip" id="hud-strip" aria-live="polite">
+          <div class="hud-pill">
+            <span class="pill-label">GOAL</span>
+            <span class="pill-stat" id="hud-goal">0/3</span>
+          </div>
+          <div class="hud-pill">
+            <span class="pill-label">COINS</span>
+            <span class="pill-stat coin" id="hud-coins">0</span>
+          </div>
+          <div class="hud-pill">
+            <span class="pill-label">TIME</span>
+            <span class="pill-stat" id="hud-time">0:00</span>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <button class="icon-btn" id="btn-mute" type="button" title="Mute / Unmute (M)">
+            SFX On
+          </button>
+          <button class="icon-btn" id="btn-restart" type="button" title="Restart Level (R)">
+            Restart
+          </button>
+          <button class="icon-btn" id="btn-pause" type="button" title="Pause (P / Esc)">
+            Pause
+          </button>
+          <button class="icon-btn" id="btn-menu" type="button" title="Main Menu">
+            Menu
+          </button>
+        </div>
+      </header>
+
+      <!-- Dedicated Player HUD Deck ABOVE the canvas (never covers gameplay!) -->
+      <section class="player-deck" id="player-deck" aria-label="Player gauges">
+        <div class="deck-card p1" id="hud-p1">
+          <div class="deck-head">
+            <span class="deck-dot p1" aria-hidden="true"></span>
+            <span class="lives-row" id="p1-lives" aria-label="Player 1 lives"></span>
+            <span class="cargo-dot hidden" id="p1-cargo" aria-hidden="true"></span>
+          </div>
+          <div class="deck-bars">
+            <div class="bar-wrap" title="Fuel">
+              <span class="bar-ico fuel-ico" aria-hidden="true"></span>
+              <div class="gauge-track">
+                <div class="gauge-fill fuel" id="p1-fuel-bar"></div>
+              </div>
+            </div>
+            <div class="bar-wrap" title="Hull">
+              <span class="bar-ico hull-ico" aria-hidden="true"></span>
+              <div class="gauge-track">
+                <div class="gauge-fill hull" id="p1-hull-bar"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="deck-card p2 join" id="hud-p2">
+          <div class="p2-join-prompt" id="p2-join-prompt">
+            <span class="join-text">Player 2 · Press</span>
+            <span class="join-key">W</span>
+            <span class="join-text">to Join Co-op</span>
+          </div>
+          <div class="p2-live hidden" id="p2-live">
+            <div class="deck-head">
+              <span class="deck-dot p2" aria-hidden="true"></span>
+              <span class="lives-row" id="p2-lives" aria-label="Player 2 lives"></span>
+              <span class="cargo-dot hidden" id="p2-cargo" aria-hidden="true"></span>
+            </div>
+            <div class="deck-bars">
+              <div class="bar-wrap" title="Fuel">
+                <span class="bar-ico fuel-ico" aria-hidden="true"></span>
+                <div class="gauge-track">
+                  <div class="gauge-fill fuel" id="p2-fuel-bar"></div>
+                </div>
+              </div>
+              <div class="bar-wrap" title="Hull">
+                <span class="bar-ico hull-ico" aria-hidden="true"></span>
+                <div class="gauge-track">
+                  <div class="gauge-fill hull" id="p2-hull-bar"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="stage-wrap">
+        <canvas
+          id="game"
+          width="1200"
+          height="720"
+          aria-label="Alien Transporter game"
+        ></canvas>
+
+        <div class="overlay" id="overlay"></div>
+      </section>
+
+      <footer class="bottom-hint">
+        <span><strong>P1:</strong> ↑ Thrust · ←/→ Tilt</span>
+        <span><strong>P2 Co-op:</strong> Press W to Join · W Thrust · A/D Tilt</span>
+        <span><strong>R:</strong> Restart · <strong>P/Esc:</strong> Pause · <strong>M:</strong> Sound</span>
+      </footer>
+    </main>
+
+    <script src="./audio.js"></script>
+    <script src="./levels.js"></script>
+    <script src="./game.js"></script>
+  </body>
+</html>
