@@ -9,6 +9,27 @@
   const THRUSTER_Y = 16;
   const THRUSTER_HIT_SHARE = 0.85;
 
+  // Full ship exterior as a set of collision circles (local space, +y is down).
+  // Covers nose, hull, both thruster pods and both landing skids so no part of
+  // the shuttle can pass through terrain or objects.
+  const SHIP_COLLIDERS = [
+    { lx: 0, ly: -14.5, r: 7.5 }, // nose cone
+    { lx: 0, ly: -3, r: 11 }, // upper hull / canopy
+    { lx: -10.5, ly: 5, r: 7.5 }, // left thruster pod / flank
+    { lx: 10.5, ly: 5, r: 7.5 }, // right thruster pod / flank
+    { lx: -17, ly: 14.5, r: 4 }, // left skid
+    { lx: 17, ly: 14.5, r: 4 }, // right skid
+    { lx: 0, ly: 10, r: 8.5 }, // lower hull
+  ];
+  // How far the lowest collision point sits below the shuttle center when upright.
+  const SHIP_REST_OFFSET = 18.5;
+  // Tiny contact skin so a resting shuttle keeps registering ground contact every frame.
+  const SHIP_CONTACT_SKIN = 0.12;
+  // Holding hard tilt while sitting still on the ground can tip the ship past
+  // its balance point and overturn it (killing that life).
+  const OVERTURN_ANGLE = 1.08;
+  const OVERTURN_MAX_SPEED = 1.2;
+
   const canvas = document.getElementById("game");
   const ctx = canvas.getContext("2d");
   const overlay = document.getElementById("overlay");
@@ -27,6 +48,7 @@
 
   function defaultSave() {
     return {
+      saveVersion: 3,
       bank: 0,
       unlocked: 1,
       stars: {},
@@ -34,7 +56,7 @@
       upgrades: { fuel: 0, thrust: 0, hull: 0, magnet: 0 },
       ownedSkins: ["mint", "cobalt"],
       selectedSkin: "mint",
-      autoLevel: false, // off by default: manual flight, you level the ship yourself
+      autoLevel: true, // assisted auto-leveling is the default
       muted: false,
     };
   }
@@ -45,10 +67,13 @@
       if (!raw) return defaultSave();
       const parsed = JSON.parse(raw);
       const { hardcore: _legacyHardcore, ...rest } = parsed;
+      // Saves from before v3 had manual flight as the default; migrate them to auto-leveling.
+      const migrated = parsed.saveVersion !== 3;
       return {
         ...defaultSave(),
         ...rest,
-        autoLevel: parsed.autoLevel === true,
+        saveVersion: 3,
+        autoLevel: migrated ? true : parsed.autoLevel !== false,
         upgrades: { ...defaultSave().upgrades, ...(parsed.upgrades || {}) },
         ownedSkins: Array.isArray(parsed.ownedSkins) ? parsed.ownedSkins : ["mint", "cobalt"],
       };
@@ -104,6 +129,31 @@
     portal: null,
     lastResult: null,
   };
+
+  // Online co-op connection state (WebRTC data channel via PeerJS)
+  const net = {
+    mode: "offline", // offline | host | guest
+    code: "",
+    peer: null,
+    conn: null,
+    guestConnected: false,
+    keys: { left: false, right: false, thrust: false },
+    lastInputAt: 0,
+    sendTimer: 0,
+    inputDirty: false,
+    inputSendTimer: 0,
+    lastSentInput: "",
+    guestOverlayShown: false,
+    guestMenuOpen: false,
+    guestLevelLoaded: false,
+    onlineMessage: "",
+    onlineMessageIsError: false,
+    connectTimer: 0,
+  };
+
+  const PEER_PREFIX = "alientransporter-v1-";
+  const ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let menuNotice = "";
 
   // Deterministic PRNG for rock shapes & village props (zero jitter!)
   function mulberry32(seed) {
@@ -402,13 +452,15 @@
     game.lastResult = null;
 
     game.village = buildVillageCache(game.level);
+    keys.clear();
 
-    // Exit portal: sealed until every alien is delivered, then the players fly into it to leave.
-    const exitPos = game.level.exit || { x: 600, y: 110 };
+    // Exit portal: hidden until every alien is delivered, then it materialises at a random
+    // open spot in the cavern and the players fly into it to leave.
     game.portal = {
-      x: exitPos.x,
-      y: exitPos.y,
+      x: 0,
+      y: 0,
       radius: 38,
+      placed: false,
       open: false,
       openT: 0,
     };
@@ -488,6 +540,11 @@
       spawnPassenger();
     }
 
+    // Online host: re-create the remote P2 shuttle every time a level (re)starts.
+    if (net.mode === "host" && net.guestConnected) {
+      addPlayer2({ remote: true, silent: true });
+    }
+
     if (activePlay) {
       game.screen = "playing";
       overlay.classList.add("hidden");
@@ -496,14 +553,24 @@
 
     updateLevelBadge();
     updateHudDom();
+
+    // Host tells the guest which level to load and sends the initial snapshot.
+    if (net.mode === "host" && net.guestConnected) {
+      net.sendTimer = 0;
+      sendToGuest({ t: "level", idx: game.levelIndex, snapshot: buildSnapshot() });
+    }
   }
 
   function updateLevelBadge() {
-    levelBadge.textContent = `Lv ${game.level.id} · ${game.level.name}${game.coopJoined ? " · Co-op" : ""}`;
+    let tag = "";
+    if (net.mode === "host") tag = net.guestConnected ? " · Online Co-op" : " · Online Room";
+    else if (net.mode === "guest") tag = " · Online Co-op";
+    else if (game.coopJoined) tag = " · Co-op";
+    levelBadge.textContent = `Lv ${game.level.id} · ${game.level.name}${tag}`;
   }
 
-  function dropInPlayer2() {
-    if (game.coopJoined || game.screen !== "playing") return;
+  function addPlayer2(cfg = {}) {
+    if (game.players.some((p) => p.id === 2)) return null;
     game.coopJoined = true;
     const skinP2 = save.selectedSkin === "nebula" ? getSkin("cobalt") : getSkin("nebula");
     const stats = getStats();
@@ -517,12 +584,22 @@
       controls: { left: "a", right: "d", thrust: "w" },
     });
     p2.invuln = 2.0;
+    p2.remote = Boolean(cfg.remote);
     game.players.push(p2);
-    SFX.powerup();
-    emitParticles(p2.x, p2.y, 18, "#ff86a8", 3.0, 2.8, 0.7);
-    addPopup(p2.x, p2.y - 34, "P2 JOINED CO-OP!", "#ff86a8");
+    if (!cfg.silent) {
+      SFX.powerup();
+      emitParticles(p2.x, p2.y, 18, "#ff86a8", 3.0, 2.8, 0.7);
+      addPopup(p2.x, p2.y - 34, cfg.remote ? "P2 JOINED ONLINE!" : "P2 JOINED CO-OP!", "#ff86a8");
+    }
     updateLevelBadge();
     updateHudDom();
+    return p2;
+  }
+
+  function dropInPlayer2() {
+    if (net.mode === "host") return; // online room: P2 is the connected guest
+    if (game.coopJoined || game.screen !== "playing") return;
+    addPlayer2({ remote: false, silent: false });
   }
 
   function createPlayer(cfg) {
@@ -565,10 +642,15 @@
       },
       sideContact: false,
       sideRolling: false,
+      groundContact: false,
       tipTime: 0,
       tipDamaged: false,
       damagedSkid: false,
       smokeTimer: 0,
+      remote: false,
+      overturnStrain: 0,
+      tipWarned: false,
+      groundedTimer: 0,
     };
   }
 
@@ -617,6 +699,23 @@
       event.preventDefault();
     }
     SFX.unlock();
+
+    // Guest in an online room: input is forwarded to the host; Esc/P toggles the room menu.
+    if (net.mode === "guest" && net.guestLevelLoaded) {
+      if ((key === "p" || key === "escape") && !event.repeat) {
+        if (net.guestMenuOpen) closeGuestLeaveOverlay();
+        else openGuestLeaveOverlay();
+        return;
+      }
+      if (key === "m" && !event.repeat) {
+        toggleMute();
+        return;
+      }
+      if (["arrowup", "arrowdown", "arrowleft", "arrowright", "w", "a", "s", "d"].includes(key)) {
+        keys.add(key);
+      }
+      return;
+    }
 
     if ((key === "p" || key === "escape") && !event.repeat) {
       if (game.screen === "playing") {
@@ -675,6 +774,7 @@
   });
   hudRefs.btnRestart.addEventListener("click", () => {
     SFX.unlock();
+    if (net.mode === "guest") return; // only the host restarts the shared run
     SFX.click();
     if (game.screen === "playing" || game.screen === "paused" || game.screen === "complete" || game.screen === "gameover") {
       loadLevelScene(game.levelIndex, true);
@@ -682,6 +782,13 @@
   });
   hudRefs.btnPause.addEventListener("click", () => {
     SFX.unlock();
+    if (net.mode === "guest") {
+      if (net.guestLevelLoaded) {
+        if (net.guestMenuOpen) closeGuestLeaveOverlay();
+        else openGuestLeaveOverlay();
+      }
+      return;
+    }
     if (game.screen === "playing") setPaused(true);
     else if (game.screen === "paused") setPaused(false);
   });
@@ -716,7 +823,9 @@
   }
 
   // ---------- Overlays ----------
-  function showMenu() {
+  function showMenu(notice = "") {
+    closeNet(true, "host-left");
+    menuNotice = notice || "";
     game.screen = "menu";
     SFX.setThrust(0);
     hudRefs.btnPause.textContent = "Pause";
@@ -725,17 +834,22 @@
   }
 
   function renderMenuOverlay() {
+    game.screen = "menu";
     const totalStars = Object.values(save.stars).reduce((a, b) => a + b, 0);
     const maxStars = LEVELS.length * 3;
+    const noticeHtml = menuNotice ? `<p class="online-notice">${escapeHtml(menuNotice)}</p>` : "";
+    menuNotice = "";
     overlay.innerHTML = `
       <div class="card">
-        <p class="eyebrow">Classic Cavern Space-Taxi · Drop-in Co-op</p>
+        <p class="eyebrow">Classic Cavern Space-Taxi · Local &amp; Online Co-op</p>
         <h2 class="title-xl">Alien Transporter</h2>
         <p class="subtitle">
           Ferry aliens between cozy underground village homes, manage momentum and fuel, land gently
           on your legs, and mind your two side thrusters — knock one out and you'll have to limp along
-          on the other! Press <strong>W</strong> anytime for 2P Co-op!
+          on the other! Press <strong>W</strong> for local 2P Co-op, or host an online room to fly
+          with a friend anywhere.
         </p>
+        ${noticeHtml}
 
         <div class="stat-strip">
           <div class="stat-box"><small>Bank</small><strong style="color:#f6b83f">${save.bank} Coins</strong></div>
@@ -745,13 +859,14 @@
 
         <div class="btn-row">
           <button class="btn btn-primary" id="act-play">Play Campaign</button>
-          <button class="btn btn-secondary" id="act-levels">Select Level</button>
+          <button class="btn btn-secondary" id="act-online">Online Co-op</button>
+          <button class="btn btn-ghost" id="act-levels">Select Level</button>
           <button class="btn btn-ghost" id="act-shop">Hangar Shop</button>
         </div>
 
         <label class="toggle-chip">
           <input type="checkbox" id="act-auto-level" ${save.autoLevel ? "checked" : ""} />
-          <span>Auto-leveling assist (off = manual flight)</span>
+          <span>Auto-leveling assist — on by default (uncheck for manual flight)</span>
         </label>
       </div>
     `;
@@ -761,6 +876,13 @@
       SFX.unlock();
       SFX.click();
       loadLevelScene(Math.min(save.unlocked - 1, LEVELS.length - 1), true);
+    });
+    overlay.querySelector("#act-online").addEventListener("click", () => {
+      SFX.unlock();
+      SFX.click();
+      net.onlineMessage = "";
+      net.onlineMessageIsError = false;
+      renderOnlineOverlay();
     });
     overlay.querySelector("#act-levels").addEventListener("click", () => {
       SFX.unlock();
@@ -917,12 +1039,12 @@
   function renderPauseOverlay() {
     overlay.innerHTML = `
       <div class="card compact">
-        <p class="eyebrow">Flight On Hold</p>
+        <p class="eyebrow">${net.mode === "host" ? "Flight On Hold · Online Co-op" : "Flight On Hold"}</p>
         <h2>Paused</h2>
-        <p class="subtitle">Take a breather — your shuttle is safely suspended.</p>
+        <p class="subtitle">${net.mode === "host" ? "Take a breather — the room is paused for both pilots. Returning to the main menu closes the room." : "Take a breather — your shuttle is safely suspended."}</p>
         <label class="toggle-chip">
           <input type="checkbox" id="pause-auto-level" ${save.autoLevel ? "checked" : ""} />
-          <span>Auto-leveling assist (off = manual flight)</span>
+          <span>Auto-leveling assist (default on; off = manual flight)</span>
         </label>
         <div class="btn-row">
           <button class="btn btn-primary" id="act-resume">Resume</button>
@@ -1011,6 +1133,703 @@
     overlay.querySelector("#act-menu").addEventListener("click", () => { SFX.click(); showMenu(); });
   }
 
+  // ---------- Online Co-op (rooms + join codes over WebRTC) ----------
+  function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function makeRoomCode() {
+    let code = "";
+    for (let i = 0; i < 5; i += 1) {
+      code += ROOM_CODE_CHARS[Math.floor(Math.random() * ROOM_CODE_CHARS.length)];
+    }
+    return code;
+  }
+
+  function peerAvailable() {
+    return typeof window.Peer === "function";
+  }
+
+  function setOnlineStatus(text, isError = false) {
+    net.onlineMessage = text;
+    net.onlineMessageIsError = isError;
+    const el = overlay.querySelector("#online-status");
+    if (el) {
+      el.textContent = text;
+      el.classList.toggle("error", isError);
+    }
+  }
+
+  function teardownPeer() {
+    if (net.conn) {
+      try { net.conn.close(); } catch { /* ignore */ }
+      net.conn = null;
+    }
+    if (net.peer) {
+      try { net.peer.destroy(); } catch { /* ignore */ }
+      net.peer = null;
+    }
+    net.guestConnected = false;
+    net.keys = { left: false, right: false, thrust: false };
+  }
+
+  function closeNet(notify = true, reason = "left") {
+    if (net.mode === "offline") return;
+    const wasMode = net.mode;
+    if (notify && net.conn && net.conn.open) {
+      try { net.conn.send({ t: "bye", reason }); } catch { /* ignore */ }
+    }
+    teardownPeer();
+    net.mode = "offline";
+    net.code = "";
+    net.guestOverlayShown = false;
+    net.guestMenuOpen = false;
+    net.guestLevelLoaded = false;
+    net.lastSentInput = "";
+    net.sendTimer = 0;
+    if (wasMode === "host") {
+      game.players = game.players.filter((p) => !p.remote);
+      if (game.players.length < 2) game.coopJoined = false;
+    } else {
+      game.coopJoined = false;
+    }
+    updateLevelBadge();
+    updateHudDom();
+  }
+
+  function sendToGuest(msg) {
+    if (net.mode !== "host" || !net.conn || !net.conn.open) return;
+    try { net.conn.send(msg); } catch { /* ignore */ }
+  }
+
+  function sendToHost(msg) {
+    if (net.mode !== "guest" || !net.conn || !net.conn.open) return;
+    try { net.conn.send(msg); } catch { /* ignore */ }
+  }
+
+  function renderOnlineOverlay() {
+    game.screen = "online";
+    SFX.setThrust(0);
+    hudRefs.btnPause.textContent = "Pause";
+    overlay.innerHTML = `
+      <div class="card compact">
+        <p class="eyebrow">Online Co-op</p>
+        <h2>Play with a Friend</h2>
+        <p class="subtitle">
+          Create a room and share the 5-character code, or type a friend's code to join as Player 2.
+          The host flies P1 (Arrow keys); the guest flies P2 (WASD or Arrow keys). Both shuttles must
+          escape the portal together!
+        </p>
+        <div class="online-create">
+          <button class="btn btn-primary" id="act-create-room">Create Room</button>
+        </div>
+        <div class="online-join">
+          <input id="online-code-input" class="code-input" maxlength="5" placeholder="ROOM CODE"
+            autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Room code" />
+          <button class="btn btn-secondary" id="act-join-room">Join Room</button>
+        </div>
+        <p class="online-status ${net.onlineMessageIsError ? "error" : ""}" id="online-status">${escapeHtml(net.onlineMessage || "")}</p>
+        <div class="btn-row">
+          <button class="btn btn-ghost" id="act-online-back">Back</button>
+        </div>
+      </div>
+    `;
+    overlay.classList.remove("hidden");
+
+    const input = overlay.querySelector("#online-code-input");
+    overlay.querySelector("#act-create-room").addEventListener("click", () => {
+      SFX.unlock();
+      SFX.click();
+      hostRoom(0);
+    });
+    const doJoin = () => {
+      SFX.unlock();
+      SFX.click();
+      joinRoom(input.value);
+    };
+    overlay.querySelector("#act-join-room").addEventListener("click", doJoin);
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        doJoin();
+      }
+    });
+    input.addEventListener("input", () => {
+      input.value = input.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 5);
+    });
+    overlay.querySelector("#act-online-back").addEventListener("click", () => {
+      SFX.click();
+      net.onlineMessage = "";
+      net.onlineMessageIsError = false;
+      renderMenuOverlay();
+    });
+  }
+
+  function renderOnlineWaitingOverlay() {
+    game.screen = "online";
+    overlay.innerHTML = `
+      <div class="card compact">
+        <p class="eyebrow">Online Co-op · Hosting</p>
+        <h2>Room Created</h2>
+        <p class="subtitle">Share this code with Player 2. The flight starts automatically when they join.</p>
+        <div class="room-code" id="room-code">${escapeHtml(net.code)}</div>
+        <p class="online-status" id="online-status">Opening room…</p>
+        <div class="btn-row">
+          <button class="btn btn-ghost" id="act-cancel-room">Cancel Room</button>
+        </div>
+      </div>
+    `;
+    overlay.classList.remove("hidden");
+    overlay.querySelector("#act-cancel-room").addEventListener("click", () => {
+      SFX.click();
+      closeNet(true, "host-left");
+      renderOnlineOverlay();
+    });
+  }
+
+  function hostRoom(attempt = 0) {
+    if (!peerAvailable()) {
+      setOnlineStatus("Online service failed to load. Check your connection and reload.", true);
+      return;
+    }
+    teardownPeer();
+    net.mode = "host";
+    net.code = makeRoomCode();
+    net.onlineMessage = "";
+    net.onlineMessageIsError = false;
+    renderOnlineWaitingOverlay();
+
+    const peer = new window.Peer(PEER_PREFIX + net.code, { debug: 0 });
+    net.peer = peer;
+    let opened = false;
+
+    peer.on("open", () => {
+      if (net.mode !== "host" || net.peer !== peer) return;
+      opened = true;
+      const el = overlay.querySelector("#online-status");
+      if (el) el.textContent = "Room is live — waiting for Player 2 to join…";
+    });
+
+    peer.on("error", (err) => {
+      if (net.mode !== "host" || net.peer !== peer) return;
+      const type = err && err.type ? err.type : "network";
+      if (type === "unavailable-id" && attempt < 3) {
+        try { peer.destroy(); } catch { /* ignore */ }
+        net.peer = null;
+        hostRoom(attempt + 1);
+        return;
+      }
+      if (!opened && ["network", "server-error", "socket-error", "socket-closed"].includes(type)) {
+        teardownPeer();
+        net.mode = "offline";
+        net.code = "";
+        renderOnlineOverlay();
+        setOnlineStatus("Could not reach the online service. Check your connection and try again.", true);
+        return;
+      }
+      if (type !== "peer-unavailable") setOnlineStatus(`Room error: ${type}`, true);
+    });
+
+    peer.on("connection", (conn) => {
+      if (net.mode !== "host" || net.peer !== peer || net.guestConnected) {
+        try { conn.close(); } catch { /* ignore */ }
+        return;
+      }
+      net.conn = conn;
+      conn.on("open", () => {
+        if (net.mode !== "host" || net.conn !== conn) {
+          try { conn.close(); } catch { /* ignore */ }
+          return;
+        }
+        onGuestConnected();
+      });
+      conn.on("data", (data) => {
+        if (net.conn === conn) onHostData(data);
+      });
+      conn.on("close", () => {
+        if (net.conn === conn) onGuestDisconnected();
+      });
+      conn.on("error", () => {
+        if (net.conn === conn) onGuestDisconnected();
+      });
+    });
+  }
+
+  function onGuestConnected() {
+    if (net.mode !== "host" || net.guestConnected) return;
+    net.guestConnected = true;
+    net.keys = { left: false, right: false, thrust: false };
+    net.lastInputAt = performance.now();
+    SFX.unlock();
+    SFX.powerup();
+
+    if (game.screen === "playing" || game.screen === "paused") {
+      // Guest joined mid-run: drop their shuttle into the current level.
+      const p2 = addPlayer2({ remote: true, silent: false });
+      if (game.screen === "paused" && p2) setPaused(false);
+      updateLevelBadge();
+      net.sendTimer = 0;
+      sendToGuest({ t: "level", idx: game.levelIndex, snapshot: buildSnapshot() });
+    } else {
+      const startIdx = Math.min(save.unlocked - 1, LEVELS.length - 1);
+      loadLevelScene(startIdx, true);
+      const p2 = game.players.find((p) => p.remote);
+      if (p2) addPopup(p2.x, p2.y - 34, "P2 JOINED ONLINE!", "#ff86a8");
+    }
+  }
+
+  function onGuestDisconnected() {
+    if (net.mode !== "host") return;
+    net.conn = null;
+    if (!net.guestConnected) return;
+    net.guestConnected = false;
+    net.keys = { left: false, right: false, thrust: false };
+    const remote = game.players.find((p) => p.remote);
+    game.players = game.players.filter((p) => !p.remote);
+    game.coopJoined = false;
+    if (remote && game.screen === "playing") {
+      addPopup(
+        Math.max(70, Math.min(WORLD.width - 70, remote.x)),
+        Math.max(90, remote.y - 30),
+        "P2 DISCONNECTED",
+        "#ff86a8",
+      );
+    }
+    updateLevelBadge();
+    updateHudDom();
+  }
+
+  function onHostData(data) {
+    if (!data || typeof data !== "object") return;
+    if (data.t === "in") {
+      net.keys.left = Boolean(data.l);
+      net.keys.right = Boolean(data.r);
+      net.keys.thrust = Boolean(data.u);
+      net.lastInputAt = performance.now();
+    } else if (data.t === "bye") {
+      if (net.conn) {
+        try { net.conn.close(); } catch { /* ignore */ }
+      }
+      onGuestDisconnected();
+    }
+  }
+
+  function joinRoom(rawCode) {
+    const code = String(rawCode || "").trim().toUpperCase();
+    if (!/^[A-Z0-9]{5}$/.test(code)) {
+      setOnlineStatus("Enter the 5-character room code.", true);
+      return;
+    }
+    if (!peerAvailable()) {
+      setOnlineStatus("Online service failed to load. Check your connection and reload.", true);
+      return;
+    }
+    teardownPeer();
+    net.mode = "guest";
+    net.code = code;
+    net.guestLevelLoaded = false;
+    net.guestOverlayShown = false;
+    net.guestMenuOpen = false;
+    net.lastSentInput = "";
+    setOnlineStatus(`Connecting to room ${code}…`);
+
+    const peer = new window.Peer(undefined, { debug: 0 });
+    net.peer = peer;
+    let conn = null;
+
+    peer.on("open", () => {
+      if (net.mode !== "guest" || net.peer !== peer) return;
+      conn = peer.connect(PEER_PREFIX + code, { reliable: true });
+      net.conn = conn;
+      conn.on("open", () => {
+        if (net.mode !== "guest" || net.conn !== conn) return;
+        setOnlineStatus(`Connected to room ${code}! Waiting for the host to start…`);
+        try { conn.send({ t: "hello", name: "P2" }); } catch { /* ignore */ }
+      });
+      conn.on("data", (data) => {
+        if (net.conn === conn) onGuestData(data);
+      });
+      conn.on("close", () => {
+        if (net.mode === "guest" && net.conn === conn) guestLostHost("The host closed the room.");
+      });
+      conn.on("error", () => {
+        if (net.mode === "guest" && net.conn === conn) guestLostHost("Connection to the host was lost.");
+      });
+    });
+
+    peer.on("error", (err) => {
+      if (net.mode !== "guest" || net.peer !== peer) return;
+      const type = err && err.type ? err.type : "network";
+      teardownPeer();
+      net.mode = "offline";
+      net.code = "";
+      renderOnlineOverlay();
+      if (type === "peer-unavailable") {
+        setOnlineStatus(`No room found with code ${code}. Check the code and try again.`, true);
+      } else {
+        setOnlineStatus(`Could not connect (${type}). Check your connection and try again.`, true);
+      }
+    });
+  }
+
+  function guestLostHost(message) {
+    if (net.mode !== "guest") return;
+    teardownPeer();
+    net.mode = "offline";
+    net.code = "";
+    net.guestLevelLoaded = false;
+    net.guestMenuOpen = false;
+    net.guestOverlayShown = false;
+    net.lastSentInput = "";
+    game.coopJoined = false;
+    showMenu(message);
+  }
+
+  function onGuestData(data) {
+    if (net.mode !== "guest" || !data || typeof data !== "object") return;
+    if (data.t === "level") {
+      net.guestLevelLoaded = true;
+      net.guestMenuOpen = false;
+      loadLevelScene(Number(data.idx) || 0, true);
+      net.guestOverlayShown = false;
+      overlay.classList.add("hidden");
+      applySnapshot(data.snapshot || data);
+      updateHudDom();
+    } else if (data.t === "s") {
+      if (!net.guestLevelLoaded) return;
+      applySnapshot(data);
+      updateHudDom();
+      updateGuestOverlay(data);
+    } else if (data.t === "bye") {
+      guestLostHost("The host closed the room.");
+    }
+  }
+
+  function hideGuestOverlay() {
+    if (!net.guestOverlayShown) return;
+    net.guestOverlayShown = false;
+    overlay.classList.add("hidden");
+  }
+
+  function updateGuestOverlay(s) {
+    if (net.mode !== "guest" || net.guestMenuOpen) return;
+    if (s.screen === "playing") {
+      hideGuestOverlay();
+      return;
+    }
+    let title = "Host Paused";
+    let body = "Waiting for the host to resume the flight…";
+    let eyebrow = "Host Paused";
+    if (s.screen === "complete") {
+      eyebrow = "Level Complete";
+      title = "Great Flying!";
+      body = "Waiting for the host to pick the next level…";
+    } else if (s.screen === "gameover") {
+      eyebrow = "Shuttles Down";
+      title = "Mission Failed";
+      body = "Waiting for the host to retry…";
+    } else if (!["paused"].includes(s.screen)) {
+      eyebrow = "In Lobby";
+      title = "Waiting for Host";
+      body = "The host is choosing what to do next…";
+    }
+    overlay.innerHTML = `
+      <div class="card compact">
+        <p class="eyebrow">Online Co-op · ${eyebrow} · Room ${escapeHtml(net.code)}</p>
+        <h2>${title}</h2>
+        <p class="subtitle">${body}</p>
+        <p class="online-status">You are Player 2 · Press <strong>Esc</strong> to leave the room</p>
+      </div>
+    `;
+    overlay.classList.remove("hidden");
+    net.guestOverlayShown = true;
+  }
+
+  function openGuestLeaveOverlay() {
+    if (net.mode !== "guest") return;
+    net.guestMenuOpen = true;
+    overlay.innerHTML = `
+      <div class="card compact">
+        <p class="eyebrow">Online Co-op · Room ${escapeHtml(net.code)}</p>
+        <h2>Playing as P2</h2>
+        <p class="subtitle">
+          Fly with <strong>W A S D</strong> or the <strong>Arrow Keys</strong>. Both shuttles must
+          escape the portal to finish the level.
+        </p>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="act-guest-resume">Resume</button>
+          <button class="btn btn-ghost" id="act-guest-leave">Leave Room</button>
+        </div>
+      </div>
+    `;
+    overlay.classList.remove("hidden");
+    overlay.querySelector("#act-guest-resume").addEventListener("click", () => {
+      SFX.click();
+      closeGuestLeaveOverlay();
+    });
+    overlay.querySelector("#act-guest-leave").addEventListener("click", () => {
+      SFX.click();
+      net.guestMenuOpen = false;
+      closeNet(true, "guest-left");
+      showMenu("You left the room.");
+    });
+  }
+
+  function closeGuestLeaveOverlay() {
+    net.guestMenuOpen = false;
+    overlay.classList.add("hidden");
+    net.guestOverlayShown = false;
+    net.lastSentInput = "";
+    game.lastTimestamp = performance.now();
+  }
+
+  // ---- State snapshots: the host simulates, the guest renders the same world ----
+  const r1 = (v) => Math.round(v * 10) / 10;
+  const r2 = (v) => Math.round(v * 100) / 100;
+  const r3 = (v) => Math.round(v * 1000) / 1000;
+
+  function snapPlayer(pl) {
+    return {
+      id: pl.id,
+      name: pl.name,
+      skinId: pl.skin.id,
+      x: r1(pl.x), y: r1(pl.y), vx: r2(pl.vx), vy: r2(pl.vy),
+      angle: r3(pl.angle), angVel: r3(pl.angVel),
+      fuel: r1(pl.fuel), maxFuel: pl.maxFuel, hull: r1(pl.hull), maxHull: pl.maxHull,
+      deliveries: pl.deliveries, coins: pl.coins, score: pl.score, lives: pl.lives,
+      landed: Boolean(pl.landed), landedPad: pl.landedPad || null,
+      passenger: pl.passenger
+        ? {
+            startPad: pl.passenger.startPad,
+            destPad: pl.passenger.destPad,
+            palette: pl.passenger.palette,
+            phase: 0,
+            walkProgress: 1,
+            active: false,
+          }
+        : null,
+      shield: Boolean(pl.shield),
+      magnetTimer: r1(pl.magnetTimer),
+      invuln: r2(pl.invuln),
+      respawnTimer: r1(pl.respawnTimer),
+      exited: Boolean(pl.exited),
+      flash: r1(pl.flash),
+      thrusting: Boolean(pl.thrusting),
+      squish: r2(pl.squish),
+      damagedSkid: Boolean(pl.damagedSkid),
+      thrusters: {
+        left: {
+          hp: r1(pl.thrusters.left.hp), maxHp: pl.thrusters.left.maxHp,
+          broken: Boolean(pl.thrusters.left.broken), hitFlash: r1(pl.thrusters.left.hitFlash),
+        },
+        right: {
+          hp: r1(pl.thrusters.right.hp), maxHp: pl.thrusters.right.maxHp,
+          broken: Boolean(pl.thrusters.right.broken), hitFlash: r1(pl.thrusters.right.hitFlash),
+        },
+      },
+    };
+  }
+
+  function buildSnapshot() {
+    const portal = game.portal;
+    return {
+      t: "s",
+      screen: game.screen,
+      elapsed: r2(game.elapsed),
+      runDeliveries: game.runDeliveries,
+      runCoins: game.runCoins,
+      coopJoined: Boolean(game.coopJoined),
+      portal: portal
+        ? {
+            x: r1(portal.x), y: r1(portal.y), radius: portal.radius,
+            placed: Boolean(portal.placed), open: Boolean(portal.open), openT: r2(portal.openT),
+          }
+        : null,
+      spawners: game.spawners.map((sp) => [r2(sp.telegraph)]),
+      players: game.players.map(snapPlayer),
+      passengers: game.passengers.map((p) => ({
+        id: p.id, startPad: p.startPad, destPad: p.destPad, palette: p.palette,
+        active: Boolean(p.active), phase: r2(p.phase), walkProgress: r2(p.walkProgress),
+      })),
+      leaving: game.leaving.map((p) => ({
+        destPad: p.destPad, startX: r1(p.startX), palette: p.palette,
+        walkProgress: r2(p.walkProgress), phase: r2(p.phase),
+      })),
+      coins: game.coins.map((c) => [c.active ? 1 : 0, r1(c.x), r1(c.y)]),
+      pickups: game.pickups.map((p) => ({
+        id: p.id, x: r1(p.x), y: r1(p.y), type: p.type, active: Boolean(p.active), phase: r2(p.phase),
+      })),
+      missiles: game.missiles.map((m) => [r1(m.x), r1(m.y), m.vertical, m.dir]),
+      barrels: game.barrels.map((b) => [b.spent ? 1 : 0, r1(b.fuse)]),
+      rocks: game.rocks.map((r) => [
+        r1(r.x), r1(r.y), r1(r.radius), r2(r.rot), r2(r.vx), r2(r.vy), r3(r.rotVel),
+      ]),
+      explosions: game.explosions.slice(-8).map((e) => ({
+        x: r1(e.x), y: r1(e.y), radius: e.radius, life: r2(e.life), maxLife: e.maxLife, color: e.color,
+      })),
+      popups: game.popups.slice(-14).map((p) => ({
+        x: r1(p.x), y: r1(p.y), text: p.text, color: p.color, life: r2(p.life),
+      })),
+    };
+  }
+
+  function applySnapshot(s) {
+    if (!s) return;
+    if (typeof s.elapsed === "number") game.elapsed = s.elapsed;
+    if (typeof s.runDeliveries === "number") game.runDeliveries = s.runDeliveries;
+    if (typeof s.runCoins === "number") game.runCoins = s.runCoins;
+    if (typeof s.coopJoined === "boolean") game.coopJoined = s.coopJoined;
+
+    if (game.portal && s.portal) {
+      game.portal.x = s.portal.x;
+      game.portal.y = s.portal.y;
+      game.portal.radius = s.portal.radius;
+      game.portal.placed = Boolean(s.portal.placed);
+      game.portal.open = Boolean(s.portal.open);
+      game.portal.openT = s.portal.openT || 0;
+    }
+
+    if (Array.isArray(s.spawners)) {
+      s.spawners.forEach((arr, i) => {
+        const sp = game.spawners[i];
+        if (sp) sp.telegraph = arr[0];
+      });
+    }
+
+    if (Array.isArray(s.players)) {
+      game.players = s.players.map((p) => {
+        const spawn = game.level.spawn[p.id === 1 ? "p1" : "p2"] || game.level.spawn.p1;
+        return {
+          id: p.id,
+          name: p.name,
+          skin: getSkin(p.skinId),
+          controls: p.id === 1
+            ? { left: "arrowleft", right: "arrowright", thrust: "arrowup" }
+            : { left: "a", right: "d", thrust: "w" },
+          remote: p.id === 2 && net.mode === "guest",
+          spawnX: spawn.x,
+          spawnY: spawn.y,
+          x: p.x, y: p.y, vx: p.vx, vy: p.vy,
+          angle: p.angle, angVel: p.angVel,
+          fuel: p.fuel, maxFuel: p.maxFuel, hull: p.hull, maxHull: p.maxHull,
+          deliveries: p.deliveries, coins: p.coins, score: p.score, lives: p.lives,
+          landed: p.landed, landedPad: p.landedPad, passenger: p.passenger,
+          shield: p.shield, magnetTimer: p.magnetTimer, invuln: p.invuln,
+          respawnTimer: p.respawnTimer, exited: p.exited, flash: p.flash,
+          thrusting: p.thrusting, pickupCooldown: 0, squish: p.squish,
+          thrusters: p.thrusters,
+          sideContact: false, sideRolling: false, groundContact: false,
+          tipTime: 0, tipDamaged: false, damagedSkid: p.damagedSkid, smokeTimer: 0,
+          overturnStrain: 0, tipWarned: false, groundedTimer: 0,
+        };
+      });
+    }
+
+    if (Array.isArray(s.passengers)) game.passengers = s.passengers.map((p) => ({ ...p }));
+    if (Array.isArray(s.leaving)) game.leaving = s.leaving.map((p) => ({ ...p }));
+
+    if (Array.isArray(s.coins)) {
+      s.coins.forEach((c, i) => {
+        const coin = game.coins[i];
+        if (!coin) return;
+        coin.active = Boolean(c[0]);
+        coin.x = c[1];
+        coin.y = c[2];
+      });
+    }
+    if (Array.isArray(s.pickups)) {
+      game.pickups = s.pickups.map((p) => ({ ...p, baseY: p.y }));
+    }
+    if (Array.isArray(s.missiles)) {
+      s.missiles.forEach((m, i) => {
+        const missile = game.missiles[i];
+        if (!missile) return;
+        missile.x = m[0];
+        missile.y = m[1];
+        missile.dir = m[3];
+      });
+    }
+    if (Array.isArray(s.barrels)) {
+      s.barrels.forEach((b, i) => {
+        const barrel = game.barrels[i];
+        if (!barrel) return;
+        barrel.spent = Boolean(b[0]);
+        barrel.fuse = b[1];
+      });
+    }
+    if (Array.isArray(s.rocks)) {
+      game.rocks = s.rocks.map((r) => ({
+        x: r[0], y: r[1], radius: r[2], rot: r[3], vx: r[4], vy: r[5], rotVel: r[6], dead: false,
+      }));
+    }
+    if (Array.isArray(s.explosions)) game.explosions = s.explosions.map((e) => ({ ...e }));
+    if (Array.isArray(s.popups)) game.popups = s.popups.map((p) => ({ ...p }));
+  }
+
+  function netHostTick(sec) {
+    if (net.mode !== "host" || !net.guestConnected) return;
+    // If the guest goes silent (closed tab without closing the channel), free their shuttle.
+    if (performance.now() - net.lastInputAt > 12000) {
+      if (net.conn) {
+        try { net.conn.close(); } catch { /* ignore */ }
+      }
+      onGuestDisconnected();
+      return;
+    }
+    net.sendTimer += sec;
+    if (net.sendTimer >= 0.05) {
+      net.sendTimer = 0;
+      sendToGuest(buildSnapshot());
+    }
+  }
+
+  function netGuestTick(sec) {
+    if (net.mode !== "guest" || !net.guestLevelLoaded) return;
+    const active = !net.guestMenuOpen;
+    const l = active && (keys.has("arrowleft") || keys.has("a"));
+    const r = active && (keys.has("arrowright") || keys.has("d"));
+    const u = active && (keys.has("arrowup") || keys.has("w"));
+    const sig = `${l ? 1 : 0}${r ? 1 : 0}${u ? 1 : 0}`;
+    net.inputSendTimer += sec;
+    if (sig !== net.lastSentInput || net.inputSendTimer >= 0.15) {
+      net.lastSentInput = sig;
+      net.inputSendTimer = 0;
+      sendToHost({ t: "in", l, r, u });
+    }
+  }
+
+  // Cosmetic-only effects for the guest (thruster exhaust, portal sparkles).
+  function updateGuestCosmetics() {
+    if (net.mode !== "guest" || !net.guestLevelLoaded) return;
+    game.players.forEach((pl) => {
+      if (!pl.thrusting || pl.lives <= 0 || pl.exited || pl.respawnTimer > 0) return;
+      if (Math.random() > 0.3) return;
+      const side = Math.random() < 0.5 ? "left" : "right";
+      if (pl.thrusters[side].broken) return;
+      const pt = localToWorld(pl, side === "left" ? -THRUSTER_X : THRUSTER_X, THRUSTER_Y + 2);
+      game.particles.push({
+        x: pt.x, y: pt.y,
+        vx: (Math.random() - 0.5) * 1.2,
+        vy: 1.8 + Math.random() * 1.2,
+        r: 2.4 + Math.random() * 2.4,
+        color: Math.random() < 0.5 ? "#ffe37f" : "#ff8c42",
+        life: 0.4, maxLife: 0.6,
+      });
+    });
+    const portal = game.portal;
+    if (portal && portal.placed && portal.open && Math.random() < 0.25) {
+      const a = Math.random() * Math.PI * 2;
+      game.particles.push({
+        x: portal.x + Math.cos(a) * portal.radius * 0.9,
+        y: portal.y + Math.sin(a) * portal.radius * 0.9,
+        vx: 0, vy: 0, r: 2.2,
+        color: Math.random() < 0.5 ? "#b79bff" : "#8ff0ff",
+        life: 0.5, maxLife: 0.6,
+      });
+    }
+  }
+
   // ---------- Loop ----------
   function loop(timestamp) {
     const rawMs = game.lastTimestamp ? timestamp - game.lastTimestamp : 16.67;
@@ -1023,10 +1842,25 @@
     updateMotes(dt);
     updateDoorsAndAliens(sec);
 
-    const activeSim = game.screen === "playing";
-    const bgSim = game.screen === "menu" || game.screen === "levels" || game.screen === "shop";
+    const isGuest = net.mode === "guest" && net.guestLevelLoaded && !net.guestMenuOpen;
+    const isGuestMenu = net.mode === "guest" && net.guestMenuOpen;
+    const activeSim = game.screen === "playing" && net.mode !== "guest";
+    const bgSim = game.screen === "menu" || game.screen === "levels" || game.screen === "shop" || game.screen === "online";
 
-    if (activeSim) {
+    if (isGuest) {
+      // Guest renders the host's authoritative snapshots and only ticks cosmetics locally.
+      netGuestTick(sec);
+      updateParticles(dt);
+      updateExplosions(dt);
+      updatePopups(dt);
+      updateGuestCosmetics();
+      if (game.screen === "playing") updateHudDom();
+    } else if (isGuestMenu) {
+      // Keep the input heartbeat alive while the guest has the room menu open.
+      netGuestTick(sec);
+      updateParticles(dt);
+      updateExplosions(dt);
+    } else if (activeSim) {
       if (game.hitstop > 0) game.hitstop -= dt;
       else stepGameplay(dt, sec);
       updateHudDom();
@@ -1038,6 +1872,8 @@
       updateParticles(dt);
       updateExplosions(dt);
     }
+
+    if (net.mode === "host") netHostTick(sec);
 
     if (game.shake > 0) game.shake = Math.max(0, game.shake - 0.55 * dt);
 
@@ -1123,12 +1959,15 @@
         sp.timer = sp.interval;
         sp.telegraph = 0;
         if (game.rocks.length < 7) {
+          // Spawn the rock fully clear of the ceiling collider, otherwise it instantly
+          // "collides" with the roof on its first update and vanishes before it can fall.
+          const radius = 13 + Math.random() * 6;
           game.rocks.push({
             x: sp.x + (Math.random() - 0.5) * 18,
-            y: WORLD.wall + 14,
+            y: WORLD.wall + radius + 6,
             vx: (Math.random() - 0.5) * 0.65,
             vy: 0.55,
-            radius: 13 + Math.random() * 6,
+            radius,
             rot: Math.random() * Math.PI * 2,
             rotVel: (Math.random() - 0.5) * 0.08,
             dead: false,
@@ -1224,7 +2063,7 @@
     game.players.forEach((pl) => {
       if (pl.respawnTimer > 0 || pl.exited) return;
       const dist = Math.hypot(pl.x - barrel.x, pl.y - barrel.y);
-      if (dist < blastRadius + TAXI_RADIUS) {
+      if (dist < blastRadius + TAXI_RADIUS || shipHitsCircle(pl, barrel.x, barrel.y, blastRadius)) {
         const ang = Math.atan2(pl.y - barrel.y, pl.x - barrel.x);
         const push = (1 - dist / (blastRadius + TAXI_RADIUS + 10)) * 2.1 + 0.5;
         pl.vx += Math.cos(ang) * push;
@@ -1331,9 +2170,9 @@
         pl.damagedSkid = false;
       }
 
-      const left = keys.has(pl.controls.left);
-      const right = keys.has(pl.controls.right);
-      const wantThrust = keys.has(pl.controls.thrust);
+      const left = pl.remote ? net.keys.left : keys.has(pl.controls.left);
+      const right = pl.remote ? net.keys.right : keys.has(pl.controls.right);
+      const wantThrust = pl.remote ? net.keys.thrust : keys.has(pl.controls.thrust);
 
       const thrustLeft = !pl.thrusters.left.broken;
       const thrustRight = !pl.thrusters.right.broken;
@@ -1342,24 +2181,62 @@
       const thrusting = wantThrust && pl.fuel > 0 && hasThruster;
       pl.thrusting = thrusting;
 
+      // Grounded hard lean tracking: holding tilt hard while sitting still can tip the ship
+      // past its balance point and overturn it. groundedTimer bridges the single frames where
+      // the shuttle rocks up onto a skid edge and briefly loses contact.
+      const groundedAtStart =
+        pl.landed || pl.sideContact || pl.groundContact || pl.groundedTimer > 0;
+      if (pl.groundedTimer > 0) pl.groundedTimer = Math.max(0, pl.groundedTimer - sec);
+      const tiltDir = right && !left ? 1 : left && !right ? -1 : 0;
+      const speedNow = Math.hypot(pl.vx, pl.vy);
+      const canOverturn =
+        groundedAtStart && !thrusting && tiltDir !== 0 && speedNow < OVERTURN_MAX_SPEED;
+      const leaningDir = Math.abs(pl.angle) > 0.5 ? Math.sign(pl.angle) : 0;
+      if (canOverturn && leaningDir !== 0 && leaningDir === tiltDir) {
+        pl.overturnStrain += sec;
+        if (Math.abs(pl.angle) > 0.74 && !pl.tipWarned) {
+          pl.tipWarned = true;
+          addPopup(pl.x, pl.y - 34, "TIPPING OVER!", "#ffb347");
+          SFX.bump(0.3);
+        }
+      } else {
+        pl.overturnStrain = Math.max(0, pl.overturnStrain - sec * 2.2);
+        if (Math.abs(pl.angle) < 0.62) pl.tipWarned = false;
+      }
+
       if (!assisted) {
-        // Manual flight (DEFAULT): real rotational inertia — you have to level the ship yourself.
+        // Manual flight: real rotational inertia — you have to level the ship yourself.
         if (left) pl.angVel -= 0.008 * dt;
         if (right) pl.angVel += 0.008 * dt;
+        // Grounded hard lean: once past the normal limit, keep cranking over slowly.
+        if (canOverturn && Math.abs(pl.angle) > 0.5 && Math.sign(pl.angle) === tiltDir) {
+          pl.angle += tiltDir * 0.0105 * dt;
+        }
         pl.angVel *= Math.pow(0.9, dt);
         pl.angVel = Math.max(-0.16, Math.min(0.16, pl.angVel));
         pl.angle += pl.angVel * dt;
       } else {
-        // Assisted auto-leveling (optional): ship rights itself when you let go of tilt.
+        // Assisted auto-leveling (DEFAULT): ship rights itself when you let go of tilt.
+        // In the air (or while thrusting) tilt is capped at normalMax. Sitting still on the
+        // ground and leaning hard into one side creeps past the cap until the ship tips over.
         const tiltSpeed = 0.04;
-        const maxTilt = 0.5;
+        const normalMax = 0.5;
+        const overHold =
+          canOverturn &&
+          tiltDir !== 0 &&
+          Math.abs(pl.angle) > normalMax - 0.06 &&
+          Math.sign(pl.angle) === tiltDir;
+        const tiltRate = tiltSpeed * (overHold ? 0.22 : 1);
+        const tiltLimit = OVERTURN_ANGLE + 0.35;
         if (left) {
-          pl.angle = Math.max(-maxTilt, pl.angle - tiltSpeed * dt);
-          pl.vx -= stats.sideForce * 0.24 * dt;
+          const limit = overHold ? -tiltLimit : -normalMax;
+          pl.angle = Math.max(limit, pl.angle - tiltRate * dt);
+          pl.vx -= stats.sideForce * 0.24 * dt * (overHold ? 0.2 : 1);
         }
         if (right) {
-          pl.angle = Math.min(maxTilt, pl.angle + tiltSpeed * dt);
-          pl.vx += stats.sideForce * 0.24 * dt;
+          const limit = overHold ? tiltLimit : normalMax;
+          pl.angle = Math.min(limit, pl.angle + tiltRate * dt);
+          pl.vx += stats.sideForce * 0.24 * dt * (overHold ? 0.2 : 1);
         }
         if (!left && !right) {
           pl.angle *= Math.pow(0.89, dt);
@@ -1381,7 +2258,8 @@
           // Left thruster gone -> only the right one fires -> nose gets pushed left (counter-clockwise).
           const dir = thrustRight ? -1 : 1;
           if (assisted) {
-            pl.angle = Math.max(-0.5, Math.min(0.5, pl.angle + dir * 0.017 * dt));
+            if (dir > 0) pl.angle = Math.min(Math.max(0.5, pl.angle), pl.angle + 0.017 * dt);
+            else pl.angle = Math.max(Math.min(-0.5, pl.angle), pl.angle - 0.017 * dt);
           } else {
             pl.angVel = Math.max(-0.16, Math.min(0.16, pl.angVel + dir * 0.0027 * dt));
           }
@@ -1434,6 +2312,18 @@
       pl.sideContact = false;
 
       resolveTerrainCollisions(pl, wasLanded, dt, sec);
+
+      // Leaning too far on the ground tips the shuttle past balance -> it overturns and is lost.
+      if (
+        pl.overturnStrain > 0.12 &&
+        tiltDir !== 0 &&
+        Math.sign(pl.angle) === tiltDir &&
+        Math.abs(pl.angle) >= OVERTURN_ANGLE &&
+        (pl.landed || pl.groundContact || pl.sideContact || pl.groundedTimer > 0)
+      ) {
+        overturnPlayer(pl);
+        return;
+      }
 
       // Side-landing recovery: if the ship touches down on its side/flank it gets a short moment
       // to roll onto its legs. Roll with your momentum and you're fine; stay stuck on your side
@@ -1494,45 +2384,173 @@
     return localX < 0 ? "left" : "right";
   }
 
+  function circleRectContact(cx, cy, r, rect) {
+    // Tiny skin so a shuttle resting on a surface keeps registering contact every frame
+    // (without it the ship sinks a hair, touches, gets pushed out, and flickers airborne).
+    const reach = r + SHIP_CONTACT_SKIN;
+    const qx = Math.max(rect.x, Math.min(cx, rect.x + rect.w));
+    const qy = Math.max(rect.y, Math.min(cy, rect.y + rect.h));
+    const dx = cx - qx;
+    const dy = cy - qy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 >= reach * reach) return null;
+    if (d2 > 1e-8) {
+      const d = Math.sqrt(d2);
+      // Within the skin but not actually overlapping: a zero-depth touch contact.
+      const depth = d >= r ? 0 : r - d;
+      return { nx: dx / d, ny: dy / d, depth, px: qx, py: qy };
+    }
+    // Circle center is inside the rectangle: push out through the nearest face.
+    const left = cx - rect.x;
+    const right = rect.x + rect.w - cx;
+    const top = cy - rect.y;
+    const bottom = rect.y + rect.h - cy;
+    const min = Math.min(left, right, top, bottom);
+    if (min === left) return { nx: -1, ny: 0, depth: left + r, px: rect.x, py: cy };
+    if (min === right) return { nx: 1, ny: 0, depth: right + r, px: rect.x + rect.w, py: cy };
+    if (min === top) return { nx: 0, ny: -1, depth: top + r, px: cx, py: rect.y };
+    return { nx: 0, ny: 1, depth: bottom + r, px: cx, py: rect.y + rect.h };
+  }
+
+  // Ship exterior circles in world space (used for hazards, bounds & debugging).
+  function shipWorldCircles(pl) {
+    const c = Math.cos(pl.angle);
+    const s = Math.sin(pl.angle);
+    return SHIP_COLLIDERS.map((shape) => ({
+      x: pl.x + shape.lx * c - shape.ly * s,
+      y: pl.y + shape.lx * s + shape.ly * c,
+      r: shape.r,
+    }));
+  }
+
+  // True when any part of the ship exterior touches a hazard circle (x, y, r).
+  function shipHitsCircle(pl, x, y, r) {
+    const c = Math.cos(pl.angle);
+    const s = Math.sin(pl.angle);
+    for (const shape of SHIP_COLLIDERS) {
+      const wx = pl.x + shape.lx * c - shape.ly * s;
+      const wy = pl.y + shape.lx * s + shape.ly * c;
+      const rr = shape.r + r;
+      const dx = wx - x;
+      const dy = wy - y;
+      if (dx * dx + dy * dy < rr * rr) return true;
+    }
+    return false;
+  }
+
+  // Collision rects for the current level. Pads sit directly on top of their supporting
+  // terrain, so merge each supported pad into that terrain block: otherwise a ship pushing
+  // out of the thin pad can be shoved straight down into the block underneath.
+  function getCollisionRects() {
+    const rects = [];
+    const mergedPads = new Set();
+    for (const t of game.level.terrain) {
+      let rect = t;
+      let supported = null;
+      for (const p of game.level.pads) {
+        if (
+          Math.abs(p.y + p.h - t.y) < 0.5 &&
+          p.x >= t.x - 0.5 &&
+          p.x + p.w <= t.x + t.w + 0.5
+        ) {
+          if (supported) {
+            supported = null; // more than one pad on this block: keep pads separate
+            break;
+          }
+          supported = p;
+        }
+      }
+      if (supported) {
+        rect = { x: t.x, y: supported.y, w: t.w, h: t.h + supported.h, padId: supported.id };
+        mergedPads.add(supported);
+      }
+      rects.push(rect);
+    }
+    for (const p of game.level.pads) {
+      if (!mergedPads.has(p)) rects.push(p);
+    }
+    return rects;
+  }
+
   function resolveTerrainCollisions(pl, wasLanded, dt, sec) {
-    const rects = [...game.level.terrain, ...game.level.pads];
+    const rects = getCollisionRects();
     const assisted = save.autoLevel;
     let hitAnyImpact = false;
+    let topHandled = false;
+    let wallHandled = false;
+    let ceilingHandled = false;
+    pl.groundContact = false;
 
-    for (let iter = 0; iter < 3; iter += 1) {
-      let resolved = false;
+    // Contact detection uses every exterior circle, but each terrain rect is resolved as a
+    // whole against the shuttle's full exterior AABB along a single axis. That keeps a ship
+    // straddling a pillar or landing between two blocks from being pushed back and forth.
+    for (let iter = 0; iter < 10; iter += 1) {
+      const ca = Math.cos(pl.angle);
+      const sa = Math.sin(pl.angle);
+      let best = null; // deepest actual overlap to push out
+      let grazing = null; // resting / touching contact (zero push, still counts as contact)
       for (let i = 0; i < rects.length; i += 1) {
-        const rect = rects[i];
-        const closestX = Math.max(rect.x, Math.min(pl.x, rect.x + rect.w));
-        const closestY = Math.max(rect.y, Math.min(pl.y, rect.y + rect.h));
-        const dx = pl.x - closestX;
-        const dy = pl.y - closestY;
-        const distSq = dx * dx + dy * dy;
+        const r = rects[i];
+        let touch = null;
+        // How far the overlapping circles reach past each face of the rect (skin included).
+        let up = 0;
+        let down = 0;
+        let left = 0;
+        let right = 0;
+        let anyOverlap = false;
+        for (const shape of SHIP_COLLIDERS) {
+          const cx = pl.x + shape.lx * ca - shape.ly * sa;
+          const cy = pl.y + shape.lx * sa + shape.ly * ca;
+          const contact = circleRectContact(cx, cy, shape.r, r);
+          if (!contact) continue;
+          anyOverlap = true;
+          if (!touch || contact.depth > touch.depth) touch = contact;
+          up = Math.max(up, cy + shape.r + SHIP_CONTACT_SKIN - r.y);
+          down = Math.max(down, r.y + r.h - (cy - shape.r - SHIP_CONTACT_SKIN));
+          left = Math.max(left, cx + shape.r + SHIP_CONTACT_SKIN - r.x);
+          right = Math.max(right, r.x + r.w - (cx - shape.r - SHIP_CONTACT_SKIN));
+        }
+        if (!anyOverlap) continue;
 
-        if (distSq >= TAXI_RADIUS * TAXI_RADIUS) continue;
-        resolved = true;
+        // Shift needed to clear this rect on each axis; pick the smallest.
+        const opts = [
+          { nx: 0, ny: -1, amt: up },
+          { nx: 0, ny: 1, amt: down },
+          { nx: -1, ny: 0, amt: left },
+          { nx: 1, ny: 0, amt: right },
+        ];
+        let pick = opts[0];
+        for (const o of opts) {
+          if (o.amt < pick.amt) pick = o;
+        }
+        if (pick.amt <= 0.0005) continue;
+        const push = Math.max(0, pick.amt - SHIP_CONTACT_SKIN);
+        const cand = { rect: r, nx: pick.nx, ny: pick.ny, depth: push, px: touch.px, py: touch.py };
+        if (push > 0.0005) {
+          if (!best || push < best.depth) best = cand;
+        } else if (!grazing || (grazing.ny > -0.55 && cand.ny < -0.55)) {
+          // Prefer a surface-underneath touch over a wall/ceiling graze for resting contact.
+          grazing = cand;
+        }
+      }
+      if (!best && !grazing) break;
+      const hit = best || grazing;
+      const rect = hit.rect;
 
-        const cx = rect.x + rect.w / 2;
-        const cy = rect.y + rect.h / 2;
-        const overX = rect.w / 2 + TAXI_RADIUS - Math.abs(pl.x - cx);
-        const overY = rect.h / 2 + TAXI_RADIUS - Math.abs(pl.y - cy);
+      // Hard positional correction: the whole shuttle is pushed so no part stays embedded.
+      pl.x += hit.nx * hit.depth;
+      pl.y += hit.ny * hit.depth;
 
-        if (overX < overY) {
-          const sign = pl.x < cx ? -1 : 1;
-          pl.x += sign * overX;
-          const impact = Math.abs(pl.vx);
-          pl.vx *= -0.4;
-          if (impact > 0.85 && !hitAnyImpact) {
-            hitAnyImpact = true;
-            emitParticles(closestX, closestY, 6, "#ffe494", 2.2, 2.0, 0.45);
-            damagePlayer(pl, Math.round(impact * 12.5), "SCRAPE", sign < 0 ? "left" : "right");
-            SFX.bump(impact / 2.5);
-          }
-        } else {
-          const onTop = pl.y < cy;
-          pl.y += onTop ? -overY : overY;
+          if (hit.ny < -0.55) {
+            // Surface below the shuttle (floor / ledge / pad top).
+            pl.groundContact = true;
+            pl.groundedTimer = 0.14;
+            if (topHandled) {
+              if (pl.landed) pl.vy = 0;
+              continue;
+            }
+            topHandled = true;
 
-          if (onTop) {
             const impactVy = Math.abs(pl.vy);
             const impactVx = Math.abs(pl.vx);
             // Legs/skids point down when the ship is within ~75° of upright -> that's a leg landing.
@@ -1543,17 +2561,27 @@
             if (onLegs) {
               // 1) Graceful touchdown on one or both legs -> clean settle, NEVER any fall damage.
               if (impactVy <= softLimit && impactVx <= (assisted ? 1.9 : 1.6)) {
-                if (!wasLanded && impactVy > 0.25) {
-                  SFX.land(true);
-                  pl.squish = Math.max(pl.squish, Math.min(0.45, impactVy * 0.7));
-                  emitParticles(pl.x, rect.y, 4, "rgba(220,238,245,0.65)", 1.0, 2.4, 0.4);
+                if (!wasLanded) {
+                  if (impactVy > 0.25) {
+                    SFX.land(true);
+                    pl.squish = Math.max(pl.squish, Math.min(0.45, impactVy * 0.7));
+                    emitParticles(pl.x, rect.y, 4, "rgba(220,238,245,0.65)", 1.0, 2.4, 0.4);
+                    pl.vx *= 0.72;
+                    pl.angle *= 0.65;
+                  } else {
+                    // Barely grazing the ground again (e.g. rocking up on a skid while leaning):
+                    // don't snap the angle back, or the ship could never lean past its skids.
+                    pl.vx *= 0.94;
+                  }
+                  pl.angVel = 0;
+                } else {
+                  // Resting on the ground: keep tilt input responsive, settle gently.
+                  pl.vx *= Math.pow(0.82, dt);
+                  pl.angVel *= Math.pow(assisted ? 0.7 : 0.86, dt);
                 }
                 pl.vy = 0;
-                pl.vx *= 0.72;
-                pl.angle *= 0.65;
-                pl.angVel = 0;
                 pl.landed = true;
-                if (rect.id) pl.landedPad = rect.id;
+                if (rect.padId || rect.id) pl.landedPad = rect.padId || rect.id;
               } else if (impactVy <= hardLimit) {
                 // 2) Medium drop on the legs -> light springy bounce, NO damage even if tilted a bit.
                 if (!hitAnyImpact) {
@@ -1638,27 +2666,70 @@
               pl.landed = false;
               pl.landedPad = null;
             }
-          } else {
+          } else if (hit.ny > 0.55) {
+            // Underside of terrain / ceiling above the shuttle.
+            if (ceilingHandled) {
+              pl.vy = Math.max(pl.vy, 0.3);
+              continue;
+            }
+            ceilingHandled = true;
             const impact = Math.abs(pl.vy);
             pl.vy = Math.max(0.3, impact * 0.4);
             if (impact > 0.9 && !hitAnyImpact) {
               hitAnyImpact = true;
-              emitParticles(closestX, closestY, 6, "#ffe494", 2.0, 2.0, 0.45);
+              emitParticles(hit.px, hit.py, 6, "#ffe494", 2.0, 2.0, 0.45);
               damagePlayer(pl, Math.round(impact * 12), "BUMP", sideFromTilt(pl));
               SFX.bump(impact / 2.5);
             }
+          } else {
+            // Vertical wall / side of an obstacle: solid lateral boundary.
+            if (wallHandled) {
+              pl.vx *= -0.2;
+              continue;
+            }
+            wallHandled = true;
+            const pushDir = hit.nx < 0 ? -1 : 1;
+            const impact = Math.abs(pl.vx);
+            pl.vx *= -0.4;
+            if (impact > 0.85 && !hitAnyImpact) {
+              hitAnyImpact = true;
+              emitParticles(hit.px, hit.py, 6, "#ffe494", 2.2, 2.0, 0.45);
+              damagePlayer(pl, Math.round(impact * 12.5), "SCRAPE", pushDir < 0 ? "left" : "right");
+              SFX.bump(impact / 2.5);
+            }
           }
-        }
-      }
-      if (!resolved) break;
     }
 
-    const minX = WORLD.wall + TAXI_RADIUS;
-    const maxX = WORLD.width - WORLD.wall - TAXI_RADIUS;
-    const minY = WORLD.wall + TAXI_RADIUS;
-    const maxY = WORLD.height - 42 - TAXI_RADIUS;
-    pl.x = Math.max(minX, Math.min(maxX, pl.x));
-    pl.y = Math.max(minY, Math.min(maxY, pl.y));
+    // Final hard bounds guard over every exterior collider point.
+    let extMinX = Infinity;
+    let extMaxX = -Infinity;
+    let extMinY = Infinity;
+    let extMaxY = -Infinity;
+    const c = Math.cos(pl.angle);
+    const s = Math.sin(pl.angle);
+    for (const shape of SHIP_COLLIDERS) {
+      const wx = pl.x + shape.lx * c - shape.ly * s;
+      const wy = pl.y + shape.lx * s + shape.ly * c;
+      extMinX = Math.min(extMinX, wx - shape.r);
+      extMaxX = Math.max(extMaxX, wx + shape.r);
+      extMinY = Math.min(extMinY, wy - shape.r);
+      extMaxY = Math.max(extMaxY, wy + shape.r);
+    }
+    const bMinX = WORLD.wall;
+    const bMaxX = WORLD.width - WORLD.wall;
+    const bMinY = WORLD.wall;
+    const bMaxY = WORLD.height - 42;
+    if (extMinX < bMinX) pl.x += bMinX - extMinX;
+    if (extMaxX > bMaxX) pl.x -= extMaxX - bMaxX;
+    if (extMinY < bMinY) pl.y += bMinY - extMinY;
+    if (extMaxY > bMaxY) pl.y -= extMaxY - bMaxY;
+  }
+
+  function overturnPlayer(pl) {
+    if (pl.lives <= 0 || pl.respawnTimer > 0 || pl.exited) return;
+    addPopup(pl.x, pl.y - 46, "OVERTURNED!", "#ff7c87");
+    pl.hull = 0;
+    destroyPlayer(pl);
   }
 
   function detectPadRest(pl, sec) {
@@ -1668,7 +2739,7 @@
         (p) =>
           pl.x >= p.x + 4 &&
           pl.x <= p.x + p.w - 4 &&
-          Math.abs(pl.y + TAXI_RADIUS - p.y) < 4.5,
+          Math.abs(pl.y + SHIP_REST_OFFSET - p.y) < 4.5,
       );
       if (pad) {
         pl.landed = true;
@@ -1805,7 +2876,7 @@
 
   function handleHazardCollisions(pl) {
     game.missiles.forEach((m) => {
-      if (Math.hypot(pl.x - m.x, pl.y - m.y) < TAXI_RADIUS + m.radius) {
+      if (shipHitsCircle(pl, m.x, m.y, m.radius)) {
         const ang = Math.atan2(pl.y - m.y, pl.x - m.x);
         pl.vx += Math.cos(ang) * 1.9;
         pl.vy += Math.sin(ang) * 1.9 - 0.3;
@@ -1818,7 +2889,7 @@
 
     game.rocks.forEach((r) => {
       if (r.dead) return;
-      if (Math.hypot(pl.x - r.x, pl.y - r.y) < TAXI_RADIUS + r.radius) {
+      if (shipHitsCircle(pl, r.x, r.y, r.radius)) {
         r.dead = true;
         emitParticles(r.x, r.y, 12, "#97a9b6", 2.8, 2.8, 0.65);
         damagePlayer(pl, 22, "ROCK!", sideTowardSource(pl, r.x, r.y));
@@ -1827,7 +2898,7 @@
 
     game.barrels.forEach((b) => {
       if (b.spent) return;
-      if (Math.hypot(pl.x - b.x, pl.y - b.y) < TAXI_RADIUS + b.radius + 2) {
+      if (shipHitsCircle(pl, b.x, b.y, b.radius + 2)) {
         detonateBarrel(b);
       }
     });
@@ -1842,7 +2913,7 @@
     const dx = b.x - a.x;
     const dy = b.y - a.y;
     const dist = Math.hypot(dx, dy);
-    const minDist = TAXI_RADIUS * 2;
+    const minDist = 38;
     if (dist > 0 && dist < minDist) {
       const nx = dx / dist;
       const ny = dy / dist;
@@ -2018,10 +3089,14 @@
     });
     pl.sideContact = false;
     pl.sideRolling = false;
+    pl.groundContact = false;
     pl.tipTime = 0;
     pl.tipDamaged = false;
     pl.damagedSkid = false;
     pl.squish = 0;
+    pl.overturnStrain = 0;
+    pl.groundedTimer = 0;
+    pl.tipWarned = false;
     addPopup(pl.x, pl.y - 30, `${pl.lives} ${pl.lives === 1 ? "LIFE" : "LIVES"} LEFT`, "#70d6ff");
   }
 
@@ -2035,20 +3110,84 @@
   }
 
   // ---------- Exit portal ----------
+  // Picks a random open spot in the cavern for the exit portal. Rejects any location
+  // where the gate (plus a safety margin) would overlap terrain, pads, ships or rock vents.
+  function pickPortalSpot() {
+    const radius = (game.portal && game.portal.radius) || 38;
+    const margin = radius + 14;
+    const minX = WORLD.wall + margin;
+    const maxX = WORLD.width - WORLD.wall - margin;
+    const minY = WORLD.wall + margin;
+    const maxY = WORLD.height - 42 - margin;
+    const blockers = [...game.level.terrain, ...game.level.pads];
+
+    const clearanceAt = (x, y) => {
+      let best = Infinity;
+      for (const r of blockers) {
+        const cx = Math.max(r.x, Math.min(x, r.x + r.w));
+        const cy = Math.max(r.y, Math.min(y, r.y + r.h));
+        const d = Math.hypot(x - cx, y - cy) - radius - 6;
+        if (d < best) best = d;
+      }
+      for (const pl of game.players) {
+        if (pl.lives > 0 && !pl.exited && pl.respawnTimer <= 0) {
+          const d = Math.hypot(x - pl.x, y - pl.y) - radius - 50;
+          if (d < best) best = d;
+        }
+      }
+      for (const sp of game.spawners) {
+        const d = Math.hypot(x - sp.x, y - (WORLD.wall + 50)) - radius - 20;
+        if (d < best) best = d;
+      }
+      return best;
+    };
+
+    let bestSpot = { x: (minX + maxX) / 2, y: (minY + maxY) / 2 };
+    let bestClear = -Infinity;
+    for (let i = 0; i < 260; i += 1) {
+      const x = minX + Math.random() * (maxX - minX);
+      const y = minY + Math.random() * (maxY - minY);
+      const cl = clearanceAt(x, y);
+      if (cl > 8) return { x, y };
+      if (cl > bestClear) {
+        bestClear = cl;
+        bestSpot = { x, y };
+      }
+    }
+    // Deterministic grid fallback: pick the most open spot available.
+    for (let gx = minX; gx <= maxX; gx += 30) {
+      for (let gy = minY; gy <= maxY; gy += 30) {
+        const cl = clearanceAt(gx, gy);
+        if (cl > bestClear) {
+          bestClear = cl;
+          bestSpot = { x: gx, y: gy };
+        }
+      }
+    }
+    return bestSpot;
+  }
+
   function openPortal() {
     const portal = game.portal;
     if (!portal || portal.open) return;
+    // The portal only appears now, at a random open spot for this run.
+    const spot = pickPortalSpot();
+    portal.x = spot.x;
+    portal.y = spot.y;
+    portal.placed = true;
     portal.open = true;
+    portal.openT = 0;
     SFX.portalOpen();
     emitParticles(portal.x, portal.y, 26, "#b79bff", 3.2, 3.0, 0.9);
     emitParticles(portal.x, portal.y, 16, "#8ff0ff", 2.4, 2.6, 0.8);
-    addPopup(portal.x, portal.y + portal.radius + 6, "PORTAL OPEN!", "#d7c4ff");
+    const popupY = Math.min(WORLD.height - 80, Math.max(WORLD.wall + 34, portal.y + portal.radius + 6));
+    addPopup(portal.x, popupY, "PORTAL OPEN!", "#d7c4ff");
     game.shake = Math.max(game.shake, 3);
   }
 
   function updatePortal(dt, sec) {
     const portal = game.portal;
-    if (!portal) return;
+    if (!portal || !portal.placed) return;
     if (!portal.open) return;
     portal.openT = Math.min(1, portal.openT + sec * 1.5);
 
@@ -2707,7 +3846,7 @@
 
   function drawPortal() {
     const portal = game.portal;
-    if (!portal) return;
+    if (!portal || !portal.placed) return;
     const r = portal.radius;
     const open = portal.openT; // 0 = sealed, 1 = fully open
     const t = game.animTime;
@@ -2715,7 +3854,7 @@
     ctx.save();
     ctx.translate(portal.x, portal.y);
 
-    // Slow orbiting outer ring (always visible so players know where the exit gate is)
+    // Slow orbiting outer ring framing the open gate
     ctx.save();
     ctx.rotate(t * 0.4);
     ctx.strokeStyle = `rgba(160, 146, 255, ${0.22 + open * 0.35})`;
