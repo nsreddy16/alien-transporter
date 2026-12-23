@@ -1,4 +1,34 @@
 (() => {
+  // Slow, calming chord bed in D major-ish harmony (frequencies in Hz).
+  const MUSIC_CHORDS = [
+    {
+      root: 73.42, // D2
+      pad: [146.83, 185.0, 220.0, 277.18], // Dmaj7
+      arp: [587.33, 659.25, 739.99, 880.0, 987.77],
+    },
+    {
+      root: 61.74, // B1
+      pad: [123.47, 146.83, 185.0, 220.0], // Bm7
+      arp: [493.88, 587.33, 659.25, 739.99, 880.0],
+    },
+    {
+      root: 49.0, // G1
+      pad: [98.0, 123.47, 146.83, 185.0], // Gmaj7
+      arp: [587.33, 739.99, 783.99, 880.0, 987.77],
+    },
+    {
+      root: 55.0, // A1
+      pad: [110.0, 138.59, 164.81, 207.65], // Amaj7
+      arp: [554.37, 659.25, 739.99, 830.61, 880.0],
+    },
+  ];
+  const MUSIC_ARP_PATTERNS = [
+    [0, -1, 2, 1, -1, 3, 2, 4],
+    [0, 2, -1, 1, 3, -1, 2, 4],
+    [1, -1, 2, 3, -1, 4, 2, -1],
+    [0, -1, 1, 2, -1, 3, 4, -1],
+  ];
+
   class SoundEngine {
     constructor() {
       this.ctx = null;
@@ -8,6 +38,13 @@
       this.thrustFilter = null;
       this.thrustRunning = false;
       this.lastRefuelTick = 0;
+      this.musicGain = null;
+      this.musicEcho = null;
+      this.musicTimer = null;
+      this.musicVolume = 0.5;
+      this.musicBeat = 0.8;
+      this.musicNextTime = 0;
+      this.musicStep = 0;
     }
 
     unlock() {
@@ -15,6 +52,7 @@
         if (this.ctx.state === "suspended") {
           this.ctx.resume().catch(() => {});
         }
+        if (!this.musicTimer) this._startMusic();
         return;
       }
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -23,12 +61,17 @@
       this.ctx = new AudioCtx();
       this.noiseBuffer = this._createNoiseBuffer();
       this._setupThrustLoop();
+      this._setupMusic();
+      this._startMusic();
     }
 
     setMuted(muted) {
       this.muted = Boolean(muted);
       if (this.muted && this.thrustGain && this.ctx) {
         this.thrustGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.03);
+      }
+      if (this.musicGain && this.ctx) {
+        this.musicGain.gain.setTargetAtTime(this.muted ? 0 : this.musicVolume, this.ctx.currentTime, 0.08);
       }
     }
 
@@ -78,6 +121,173 @@
       const target = this.muted ? 0 : Math.min(0.085, Math.max(0, intensity * 0.08));
       this.thrustGain.gain.setTargetAtTime(target, now, 0.04);
       this.thrustFilter.frequency.setTargetAtTime(260 + intensity * 260, now, 0.05);
+    }
+
+    // ---------- Procedural ambient background music ----------
+    _setupMusic() {
+      if (!this.ctx || this.musicGain) return;
+      const ctx = this.ctx;
+      const bus = ctx.createGain();
+      bus.gain.value = this.muted ? 0 : this.musicVolume;
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.value = 1500;
+      filter.Q.value = 0.35;
+      bus.connect(filter);
+      filter.connect(ctx.destination);
+
+      // Very slow filter drift keeps the pad breathing rather than static.
+      const lfo = ctx.createOscillator();
+      lfo.frequency.value = 0.045;
+      const lfoDepth = ctx.createGain();
+      lfoDepth.gain.value = 380;
+      lfo.connect(lfoDepth);
+      lfoDepth.connect(filter.frequency);
+      lfo.start();
+
+      // Soft echo bus for the sparse arpeggio plucks.
+      const delay = ctx.createDelay(1.5);
+      delay.delayTime.value = this.musicBeat * 0.75;
+      const feedback = ctx.createGain();
+      feedback.gain.value = 0.32;
+      const echoFilter = ctx.createBiquadFilter();
+      echoFilter.type = "lowpass";
+      echoFilter.frequency.value = 2000;
+      delay.connect(echoFilter);
+      echoFilter.connect(feedback);
+      feedback.connect(delay);
+      delay.connect(bus);
+
+      this.musicGain = bus;
+      this.musicEcho = delay;
+    }
+
+    _startMusic() {
+      if (!this.ctx || !this.musicGain || this.musicTimer) return;
+      this.musicNextTime = this.ctx.currentTime + 0.12;
+      this.musicStep = 0;
+      this.musicTimer = setInterval(() => this._musicTick(), 180);
+      this._musicTick();
+    }
+
+    _musicTick() {
+      if (!this.ctx || !this.musicGain) return;
+      const now = this.ctx.currentTime;
+      if (this.musicNextTime < now - 0.4) this.musicNextTime = now + 0.05;
+      const eighth = this.musicBeat / 2;
+      while (this.musicNextTime < now + 0.55) {
+        const step = this.musicStep;
+        if (step % 8 === 0) {
+          const chordIndex = Math.floor(step / 8) % MUSIC_CHORDS.length;
+          this._scheduleChord(chordIndex, this.musicNextTime);
+        }
+        this._schedulePluck(step, this.musicNextTime);
+        this.musicStep += 1;
+        this.musicNextTime += eighth;
+      }
+    }
+
+    _scheduleChord(index, time) {
+      const ctx = this.ctx;
+      if (!ctx) return;
+      const chord = MUSIC_CHORDS[index];
+      if (!chord) return;
+      const barLen = this.musicBeat * 4;
+
+      // Warm low root note
+      this._musicVoice("sine", chord.root, time, barLen + 1.4, 0.45, 1.7, 0.06, 0);
+
+      // Shimmering detuned pad voices
+      chord.pad.forEach((freq, i) => {
+        this._musicVoice("sine", freq, time, barLen + 1.8, 1.15, 2.1, 0.032, i % 2 ? 4 : -4);
+        this._musicVoice(
+          "triangle",
+          freq * 0.998,
+          time + 0.05,
+          barLen + 1.6,
+          1.3,
+          2.1,
+          0.014,
+          i % 2 ? -7 : 7,
+        );
+      });
+    }
+
+    _musicVoice(type, freq, startTime, duration, attack, release, volume, detune = 0) {
+      const ctx = this.ctx;
+      if (!ctx || !this.musicGain) return;
+      const osc = ctx.createOscillator();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, startTime);
+      if (detune) osc.detune.setValueAtTime(detune, startTime);
+      const gain = ctx.createGain();
+      const endTime = startTime + duration;
+      const releaseStart = Math.max(startTime + attack, endTime - release);
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(volume, startTime + attack);
+      gain.gain.setValueAtTime(volume, releaseStart);
+      gain.gain.exponentialRampToValueAtTime(0.0001, endTime);
+      osc.connect(gain);
+      gain.connect(this.musicGain);
+      osc.start(startTime);
+      osc.stop(endTime + 0.05);
+    }
+
+    _schedulePluck(step, time) {
+      const ctx = this.ctx;
+      if (!ctx || !this.musicGain) return;
+      const bar = Math.floor(step / 8);
+      const chord = MUSIC_CHORDS[bar % MUSIC_CHORDS.length];
+      const pattern = MUSIC_ARP_PATTERNS[bar % MUSIC_ARP_PATTERNS.length];
+      const idx = pattern[step % 8];
+      if (idx < 0) return;
+      const baseFreq = chord.arp[idx % chord.arp.length];
+      const freq = step % 8 === 7 && bar % 2 === 1 ? baseFreq * 2 : baseFreq;
+      const at = time + 0.01;
+
+      const osc = ctx.createOscillator();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(freq, at);
+      const gain = ctx.createGain();
+      const vol = step % 2 === 0 ? 0.048 : 0.03;
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.linearRampToValueAtTime(vol, at + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + 1.0);
+
+      // Quiet octave shimmer
+      const shimmer = ctx.createOscillator();
+      shimmer.type = "sine";
+      shimmer.frequency.setValueAtTime(freq * 2.002, at);
+      const shimmerGain = ctx.createGain();
+      shimmerGain.gain.setValueAtTime(0.0001, at);
+      shimmerGain.gain.linearRampToValueAtTime(vol * 0.18, at + 0.02);
+      shimmerGain.gain.exponentialRampToValueAtTime(0.0001, at + 0.7);
+
+      let out = gain;
+      if (ctx.createStereoPanner) {
+        const panner = ctx.createStereoPanner();
+        panner.pan.setValueAtTime(((step % 4) - 1.5) * 0.24, at);
+        gain.connect(panner);
+        shimmerGain.connect(panner);
+        panner.connect(this.musicGain);
+        if (this.musicEcho) panner.connect(this.musicEcho);
+        out = null;
+      }
+      osc.connect(gain);
+      shimmer.connect(shimmerGain);
+      if (out) {
+        gain.connect(this.musicGain);
+        shimmerGain.connect(this.musicGain);
+        if (this.musicEcho) {
+          gain.connect(this.musicEcho);
+          shimmerGain.connect(this.musicEcho);
+        }
+      }
+      osc.start(at);
+      osc.stop(at + 1.05);
+      shimmer.start(at);
+      shimmer.stop(at + 0.76);
     }
 
     _tone(type, freqStart, freqEnd, duration, volume = 0.1, delay = 0) {

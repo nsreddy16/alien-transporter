@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Alien Transporter</title>
-    <link rel="stylesheet" href="./styles.css?v=3" />
+    <link rel="stylesheet" href="./styles.css?v=4" />
   </head>
   <body>
     <main class="app-shell">
@@ -17,7 +17,7 @@
 
         <div class="hud-strip" id="hud-strip" aria-live="polite">
           <div class="hud-pill">
-            <span class="pill-label">GOAL</span>
+            <span class="pill-label" id="hud-goal-label">GOAL</span>
             <span class="pill-stat" id="hud-goal">0/3</span>
           </div>
           <div class="hud-pill">
@@ -25,14 +25,14 @@
             <span class="pill-stat coin" id="hud-coins">0</span>
           </div>
           <div class="hud-pill">
-            <span class="pill-label">TIME</span>
+            <span class="pill-label" id="hud-time-label">TIME</span>
             <span class="pill-stat" id="hud-time">0:00</span>
           </div>
         </div>
 
         <div class="toolbar">
           <button class="icon-btn" id="btn-mute" type="button" title="Mute / Unmute (M)">
-            SFX On
+            Sound On
           </button>
           <button class="icon-btn" id="btn-restart" type="button" title="Restart Level (R)">
             Restart
@@ -64,9 +64,9 @@
       </footer>
     </main>
 
-    <script src="./audio.js?v=3"></script>
-    <script src="./levels.js?v=3"></script>
+    <script src="./audio.js?v=4"></script>
+    <script src="./levels.js?v=4"></script>
     <script src="./peerjs.min.js"></script>
-    <script src="./game.js?v=3"></script>
+    <script src="./game.js?v=4"></script>
   </body>
 </html>
