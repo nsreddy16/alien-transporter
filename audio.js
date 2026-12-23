@@ -45,9 +45,47 @@
       this.musicBeat = 0.8;
       this.musicNextTime = 0;
       this.musicStep = 0;
+      this.thrustSource = null;
+      this.wantsSound = false;
+
+      // Kill all audio the instant the page is closed/navigated away so a
+      // lingering AudioContext or scheduled pad tail can never keep playing.
+      const shutdown = () => this.shutdown();
+      window.addEventListener("pagehide", shutdown);
+      window.addEventListener("beforeunload", shutdown);
+      document.addEventListener("freeze", shutdown);
+      window.addEventListener("pageshow", () => {
+        if (this.wantsSound) this.unlock();
+      });
+    }
+
+    shutdown() {
+      if (this.musicTimer) {
+        clearInterval(this.musicTimer);
+        this.musicTimer = null;
+      }
+      if (this.thrustSource) {
+        try { this.thrustSource.stop(); } catch { /* already stopped */ }
+        this.thrustSource = null;
+      }
+      this.thrustRunning = false;
+      this.thrustGain = null;
+      this.thrustFilter = null;
+      this.musicGain = null;
+      this.musicEcho = null;
+      const ctx = this.ctx;
+      this.ctx = null;
+      this.noiseBuffer = null;
+      if (ctx) {
+        try {
+          const closing = ctx.close();
+          if (closing && closing.catch) closing.catch(() => {});
+        } catch { /* ignore */ }
+      }
     }
 
     unlock() {
+      this.wantsSound = true;
       if (this.ctx) {
         if (this.ctx.state === "suspended") {
           this.ctx.resume().catch(() => {});
@@ -110,6 +148,7 @@
       gain.connect(this.ctx.destination);
       source.start();
 
+      this.thrustSource = source;
       this.thrustFilter = filter;
       this.thrustGain = gain;
       this.thrustRunning = true;
