@@ -54,12 +54,14 @@
     goal: document.getElementById("hud-goal"),
     goalLabel: document.getElementById("hud-goal-label"),
     coins: document.getElementById("hud-coins"),
+    coinsLabel: document.getElementById("hud-coins-label"),
     time: document.getElementById("hud-time"),
     timeLabel: document.getElementById("hud-time-label"),
     btnMute: document.getElementById("btn-mute"),
     btnRestart: document.getElementById("btn-restart"),
     btnPause: document.getElementById("btn-pause"),
     btnMenu: document.getElementById("btn-menu"),
+    hintP2: document.getElementById("hint-p2"),
   };
 
   function defaultSave() {
@@ -527,7 +529,7 @@
     return {
       id: 2000 + (seed % 7000),
       name: "Endless Skies",
-      subtitle: "Climb the village spires forever — deliver aliens and chase a new high score",
+      subtitle: "Climb the spires and carry aliens to higher pads for score, fuel and repairs",
       theme,
       goal: 999999999,
       versusTime: 9999,
@@ -695,6 +697,7 @@
       maxSector: 0,
       score: 0,
       altitude: 0,
+      streak: 0,
       startBest: save.endlessBest || 0,
       sectors: [],
     };
@@ -721,6 +724,7 @@
       maxSector: 0,
       score: 0,
       altitude: 0,
+      streak: 0,
       startBest: save.endlessBest || 0,
       sectors: [],
     };
@@ -789,7 +793,7 @@
 
     const sector = Math.max(0, Math.ceil((118 - focusY) / ENDLESS_SECTOR_H));
     if (sector > end.maxSector) {
-      const gained = (sector - end.maxSector) * 40;
+      const gained = (sector - end.maxSector) * 25;
       end.maxSector = sector;
       addEndlessScore(gained);
       const px = alive[0] ? alive[0].x : WORLD.width / 2;
@@ -831,13 +835,18 @@
     );
     const pool = freeFromPlayers.length > 0 ? freeFromPlayers : candidates;
     const start = pool[Math.floor(Math.random() * pool.length)];
-    const destPool = pads.filter((p) => {
-      if (p.id === start.id) return false;
-      const dy = p.y - start.y;
-      return dy > -760 && dy < 760;
-    });
+    // Endless fares always head upward: drop-offs are higher pads so ferrying aliens
+    // is the natural way to climb the spires.
+    const riseTo = (p) => start.y - p.y;
+    const above = pads.filter((p) => p.id !== start.id && riseTo(p) > 40 && riseTo(p) < 900);
+    const destPool = above.length > 0
+      ? above
+      : pads.filter((p) => p.id !== start.id && Math.abs(p.y - start.y) < 760);
     if (destPool.length === 0) return;
-    const closePool = destPool.filter((p) => Math.abs(p.y - start.y) < 470);
+    const closePool = destPool.filter((p) => {
+      const rise = riseTo(p);
+      return rise > 60 && rise < 560;
+    });
     const destList = closePool.length > 0 ? closePool : destPool;
     const dest = destList[Math.floor(Math.random() * destList.length)];
     const palette = ALIEN_PALETTE[Math.floor(Math.random() * ALIEN_PALETTE.length)];
@@ -888,7 +897,7 @@
     game.portal = {
       x: 0,
       y: 0,
-      radius: 38,
+      radius: 46,
       placed: false,
       open: false,
       openT: 0,
@@ -953,7 +962,8 @@
     const skinP1 = getSkin(save.selectedSkin);
     const stats = getStats();
 
-    // Every level starts 1-player; pressing W anytime drops in Player 2 for co-op!
+    // Every level starts 1-player. Press Enter during campaign play to drop in local
+    // Player 2; Endless Run is solo-only.
     game.players = [
       createPlayer({
         id: 1,
@@ -972,7 +982,7 @@
     }
 
     // Online host: re-create the remote P2 shuttle every time a level (re)starts.
-    if (net.mode === "host" && net.guestConnected) {
+    if (net.mode === "host" && net.guestConnected && !game.level.endless) {
       addPlayer2({ remote: true, silent: true });
     }
 
@@ -995,6 +1005,8 @@
 
 
   function startEndlessRun() {
+    // Endless Run is strictly solo: never carry an online room into the run.
+    if (net.mode !== "offline") closeNet(true, "host-left");
     loadLevelScene(-1, true, buildEndlessLevel());
   }
 
@@ -1034,6 +1046,7 @@
   }
 
   function addPlayer2(cfg = {}) {
+    if (game.level.endless) return null; // Endless Run is a solo flight
     if (game.players.some((p) => p.id === 2)) return null;
     game.coopJoined = true;
     const skinP2 = save.selectedSkin === "nebula" ? getSkin("cobalt") : getSkin("nebula");
@@ -1049,13 +1062,6 @@
     });
     p2.invuln = 2.0;
     p2.remote = Boolean(cfg.remote);
-    if (game.level.endless) {
-      const spot = findEndlessSafeSpot();
-      p2.x = spot.x;
-      p2.y = spot.y;
-      p2.spawnX = spot.x;
-      p2.spawnY = spot.y;
-    }
     game.players.push(p2);
     if (!cfg.silent) {
       SFX.powerup();
@@ -1070,6 +1076,11 @@
   function dropInPlayer2() {
     if (net.mode === "host") return; // online room: P2 is the connected guest
     if (game.coopJoined || game.screen !== "playing") return;
+    if (game.level.endless) {
+      const p1 = game.players[0];
+      if (p1) addPopup(p1.x, p1.y - 40, "ENDLESS RUN IS SOLO", "#9be2ff");
+      return;
+    }
     addPlayer2({ remote: false, silent: false });
   }
 
@@ -1475,7 +1486,7 @@
         <p class="subtitle">
           Ferry aliens between village homes. Fly with the arrow keys or WASD, land gently, refuel,
           and keep both side thrusters in one piece. Press <strong>Enter</strong> to drop in a
-          second local pilot, host an online room to fly with a friend, or take on the Endless Run.
+          second local pilot, host an online room to fly with a friend, or take on the solo Endless Run.
         </p>
         ${noticeHtml}
 
@@ -1488,7 +1499,7 @@
 
         <div class="btn-row">
           <button class="btn btn-primary" id="act-play">Play Campaign</button>
-          <button class="btn btn-secondary" id="act-endless">Endless Run</button>
+          <button class="btn btn-secondary" id="act-endless">Endless Run (Solo)</button>
           <button class="btn btn-secondary" id="act-online">Online Co-op</button>
           <button class="btn btn-ghost" id="act-levels">Select Level</button>
           <button class="btn btn-ghost" id="act-shop">Hangar Shop</button>
@@ -1683,18 +1694,23 @@
   function renderPauseOverlay() {
     overlayBack = null;
     confirmCancel = null;
+    const endless = Boolean(game.level.endless);
+    const p2Help = endless ? "" : `<span><strong>P2</strong> Press Enter to join · WASD</span>`;
+    const legend = endless
+      ? "Deliver aliens to higher pads for big score, fuel &amp; repairs · Green pads refuel · Blue pads repair"
+      : "Green pads refuel · Blue pads repair · Yellow beams mark drop-offs · Fly into the portal when it opens";
     overlay.innerHTML = `
       <div class="card compact">
-        <p class="eyebrow">${net.mode === "host" ? "Paused · Online Co-op" : "Paused"}</p>
+        <p class="eyebrow">${net.mode === "host" ? "Paused · Online Co-op" : endless ? "Paused · Solo Endless Run" : "Paused"}</p>
         <h2>Paused</h2>
         <p class="subtitle">${net.mode === "host" ? "The room is paused for both pilots. Returning to the main menu closes the room." : "Your shuttle is safely on hold."}</p>
         <div class="pause-help">
           <div class="pause-keys">
             <span><strong>P1</strong> Arrows or WASD</span>
-            <span><strong>P2</strong> Press Enter to join · WASD</span>
+            ${p2Help}
             <span><strong>Sound</strong> M</span>
           </div>
-          <p class="legend-line">Green pads refuel · Blue pads repair · Yellow beams mark drop-offs · Fly into the portal when it opens</p>
+          <p class="legend-line">${legend}</p>
         </div>
         <label class="toggle-chip">
           <input type="checkbox" id="pause-auto-level" ${save.autoLevel ? "checked" : ""} />
@@ -1973,11 +1989,12 @@
     };
     overlay.innerHTML = `
       <div class="card compact">
-        <p class="eyebrow">Online Co-op</p>
+        <p class="eyebrow">Online Co-op · Campaign</p>
         <h2>Play with a Friend</h2>
         <p class="subtitle">
-          Create a room and share the 5-character code, or type a friend's code to join as Player 2.
+          Create a campaign room and share the 5-character code, or type a friend's code to join as Player 2.
           Both pilots can fly with WASD or the arrow keys. Both shuttles must escape the portal together.
+          Endless Run is solo-only.
         </p>
         <div class="online-create">
           <button class="btn btn-primary" id="act-create-room">Create Room</button>
@@ -2213,6 +2230,17 @@
 
   function onGuestConnected() {
     if (net.mode !== "host" || net.guestConnected) return;
+    // Endless Run is solo-only: politely refuse a guest while the host is in an endless run.
+    if (game.level.endless) {
+      const conn = net.conn;
+      net.conn = null;
+      if (conn) {
+        try { conn.send({ t: "bye", reason: "endless-solo" }); } catch { /* ignore */ }
+        try { conn.close(); } catch { /* ignore */ }
+      }
+      net.keys = { left: false, right: false, thrust: false };
+      return;
+    }
     net.guestConnected = true;
     net.keys = { left: false, right: false, thrust: false };
     net.lastInputAt = performance.now();
@@ -2459,7 +2487,11 @@
       updateHudDom();
       updateGuestOverlay(data);
     } else if (data.t === "bye") {
-      guestLostHost("The host closed the room.");
+      guestLostHost(
+        data.reason === "endless-solo"
+          ? "The host started a solo Endless Run."
+          : "The host closed the room.",
+      );
     }
   }
 
@@ -3777,14 +3809,16 @@
       pl.deliveries += 1;
       game.runDeliveries += 1;
 
+      const endlessRun = Boolean(game.level.endless);
       const coinReward = 5;
       pl.coins += coinReward;
       pl.score += 100;
       game.runCoins += coinReward;
 
-      pl.fuel = Math.min(pl.maxFuel, pl.fuel + pl.maxFuel * 0.14);
-      pl.hull = Math.min(pl.maxHull, pl.hull + 10);
-      repairThrusters(pl, 8);
+      // Delivering a fare refuels and patches the shuttle; Endless relies on this to keep flying.
+      pl.fuel = Math.min(pl.maxFuel, pl.fuel + pl.maxFuel * (endlessRun ? 0.2 : 0.14));
+      pl.hull = Math.min(pl.maxHull, pl.hull + (endlessRun ? 14 : 10));
+      repairThrusters(pl, endlessRun ? 12 : 8);
       pl.pickupCooldown = 0.45;
 
       const house = getHouseForPad(pad.id);
@@ -3801,9 +3835,15 @@
 
       let endlessGain = 0;
       if (game.level.endless) {
-        endlessGain = 100 + (game.endless ? game.endless.maxSector * 10 : 0);
+        if (game.endless) {
+          game.endless.streak = (game.endless.streak || 0) + 1;
+          const streakBonus = Math.min(10, game.endless.streak - 1) * 20;
+          endlessGain = 140 + game.endless.maxSector * 25 + streakBonus;
+          game.endless.altitude = Math.max(game.endless.altitude, Math.round((ENDLESS_FLOOR_Y - pl.y) / 10));
+        } else {
+          endlessGain = 140;
+        }
         addEndlessScore(endlessGain);
-        game.endless.altitude = Math.max(game.endless.altitude, Math.round((ENDLESS_FLOOR_Y - pl.y) / 10));
       }
 
       game.passengers = game.passengers.filter((p) => p.id !== delivered.id);
@@ -3815,6 +3855,9 @@
         game.level.endless ? `DELIVERED! +${endlessGain} pts` : `DELIVERED! +${coinReward}c`,
         "#5de0b2",
       );
+      if (game.level.endless && game.endless && game.endless.streak >= 2) {
+        addPopup(pl.x, pl.y - 56, `STREAK ×${game.endless.streak}`, "#ff86a8");
+      }
 
       // All aliens delivered? The exit portal lights up — players must fly into it to leave!
       if (game.runDeliveries >= game.level.goal) openPortal();
@@ -4103,6 +4146,7 @@
     game.shake = Math.max(game.shake, 13);
     game.hitstop = 3;
     game.runCrashes += 1;
+    if (game.endless) game.endless.streak = 0;
 
     if (pl.passenger) {
       pl.passenger.active = true;
@@ -4212,7 +4256,7 @@
   // Picks a random open spot in the cavern for the exit portal. Rejects any location
   // where the gate (plus a safety margin) would overlap terrain, pads, ships or rock vents.
   function pickPortalSpot() {
-    const radius = (game.portal && game.portal.radius) || 38;
+    const radius = (game.portal && game.portal.radius) || 46;
     const margin = radius + 14;
     const minX = WORLD.wall + margin;
     const maxX = WORLD.width - WORLD.wall - margin;
@@ -4305,10 +4349,11 @@
     }
 
     // Every still-active player has to fly into the portal to leave the level.
+    // Enter once the shuttle center is inside the gate radius (~half the ship over the hole).
     for (const pl of game.players) {
       if (pl.lives <= 0 || pl.exited || pl.respawnTimer > 0) continue;
       const dist = Math.hypot(pl.x - portal.x, pl.y - portal.y);
-      if (dist <= portal.radius * 0.68) {
+      if (dist <= portal.radius) {
         absorbPlayerIntoPortal(pl);
         if (game.screen !== "playing") return;
       }
@@ -4417,18 +4462,27 @@
   }
 
   function updateHudDom() {
-    if (game.level.endless && game.endless) {
+    const endless = Boolean(game.level.endless && game.endless);
+    if (hudRefs.hintP2) hudRefs.hintP2.hidden = Boolean(game.level.endless);
+    if (endless) {
       if (hudRefs.goalLabel) hudRefs.goalLabel.textContent = "SCORE";
       hudRefs.goal.textContent = `${game.endless.score}`;
+      if (hudRefs.coinsLabel) hudRefs.coinsLabel.textContent = "ALIENS";
+      hudRefs.coins.textContent = `${game.runDeliveries}`;
+      hudRefs.coins.classList.remove("coin");
+      hudRefs.coins.classList.add("fare");
       if (hudRefs.timeLabel) hudRefs.timeLabel.textContent = "ALT";
       hudRefs.time.textContent = `${game.endless.altitude}m`;
     } else {
       if (hudRefs.goalLabel) hudRefs.goalLabel.textContent = "GOAL";
       hudRefs.goal.textContent = `${game.runDeliveries}/${game.level.goal}`;
+      if (hudRefs.coinsLabel) hudRefs.coinsLabel.textContent = "COINS";
+      hudRefs.coins.textContent = `${game.runCoins}`;
+      hudRefs.coins.classList.add("coin");
+      hudRefs.coins.classList.remove("fare");
       if (hudRefs.timeLabel) hudRefs.timeLabel.textContent = "TIME";
       hudRefs.time.textContent = formatTime(game.elapsed);
     }
-    hudRefs.coins.textContent = `${game.runCoins}`;
     updateLevelBadge();
   }
 
@@ -6246,15 +6300,19 @@
   }
 
   function drawLevelIntroBanner() {
-    if (game.screen !== "playing" || game.level.endless) return;
-    if (game.elapsed > 3.6) return;
+    if (game.screen !== "playing") return;
+    const endless = Boolean(game.level.endless);
+    const showFor = endless ? 4.4 : 3.6;
+    if (game.elapsed > showFor) return;
     const fadeIn = Math.min(1, game.elapsed / 0.3);
-    const fadeOut = Math.min(1, (3.6 - game.elapsed) / 0.6);
+    const fadeOut = Math.min(1, (showFor - game.elapsed) / 0.6);
     const alpha = Math.max(0, Math.min(1, fadeIn * fadeOut));
     if (alpha <= 0.01) return;
     const lvl = game.level;
-    const title = `Level ${lvl.id} · ${lvl.name}`;
-    const sub = lvl.subtitle || "";
+    const title = endless ? "Endless Skies · Solo" : `Level ${lvl.id} · ${lvl.name}`;
+    const sub = endless
+      ? "Deliver aliens to higher pads for big score, fuel & repairs"
+      : lvl.subtitle || "";
 
     ctx.save();
     ctx.globalAlpha = alpha;
@@ -6324,7 +6382,7 @@
     const rightX = WORLD.width - HUD_MARGIN - HUD_CARD_W;
     if (game.coopJoined && p2) {
       drawPlayerHudCard(p2, rightX, HUD_TOP);
-    } else {
+    } else if (!game.level.endless) {
       drawJoinHudCard(rightX, HUD_TOP);
     }
     drawLevelIntroBanner();

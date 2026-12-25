@@ -43,7 +43,10 @@ injected only by the local test harness.
 - Full ship exterior is hard collision against terrain/objects (7 collision
   circles, not just a center circle).
 - Portal appears only after all deliveries are complete, at a random valid
-  clear spot; in co-op all living players must enter it to finish.
+  clear spot; in co-op all living players must enter it to finish. Gate visual
+  radius is 46px and a living player is absorbed once their center is within
+  `portal.radius` of the gate (~half the shuttle overlapping the hole), not a
+  tiny center-only threshold.
 - HUD lives on the canvas/header corners; no letter labels on pads (icons/
   beams/pointer instead). Destination beam and ship pointer stay. Header
   HUD/toolbar/badge/footer are hidden outside gameplay via `body.in-run`.
@@ -65,12 +68,20 @@ injected only by the local test harness.
 - Canvas backing store is DPR-scaled (capped at 2) via `syncCanvasResolution`;
   the stage keeps its 5:3 ratio and fits shorter viewport heights, aligned with
   the 1200px top bar.
+- Endless Run is **solo-only**: no local P2 drop-in (`addPlayer2`/Enter blocked
+  with feedback), no join HUD card or footer P2 hint, and no online co-op
+  (starting a run closes any room, guests are refused with `bye` reason
+  `endless-solo`; online UI is labeled campaign-only).
 - Endless Run: infinitely generated vertical map, random every run, endless
   until death, high score persisted (`save.endlessBest`,
-  `save.endlessBestDrops`). Emphasis on flying and drop-offs over obstacles.
-  Vertical scrolling camera (`game.cameraY` <= 0); 560px sectors generated
-  upward; `game.level.endless = true`; seamless strata backdrop; sectors contain
-  side walls, ledges, pads, coins, occasional lasers. Stilts do not form there.
+  `save.endlessBestDrops`). Vertical scrolling camera (`game.cameraY` <= 0);
+  560px sectors generated upward; `game.level.endless = true`; seamless strata
+  backdrop; sectors contain side walls, ledges, pads, coins, occasional lasers.
+  Stilts do not form there. Aliens are the core loop: HUD shows SCORE / ALIENS /
+  ALT, passenger destinations are chosen on higher pads so ferrying climbs the
+  spires, deliveries are the primary score (`140 + maxSector * 25 + capped
+  streak bonus`, streak resets on crash) and refuel/repair extra, while sector
+  advance only grants +25. Pause help and the intro banner explain the loop.
 - Lasers: axis-aligned thin rects `{x, y, w, h, on, off, phase}` cycling
   deterministically from `game.elapsed` (`laserCycle` / `laserIsActive`), so
   online snapshots need no extra laser state. Render active beam + dashed
@@ -80,9 +91,10 @@ injected only by the local test harness.
   density, laser barriers on levels 11–14.
 - Online co-op: PeerJS public cloud broker + WebRTC data channel. 5-char room
   code from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`; peer id
-  `alientransporter-v1-<CODE>`. Host is authoritative simulation; guest renders
-  host snapshots. Host sends `{t:"level"}`, periodic `{t:"s"}` snapshots, and
-  `{t:"sector"}` in endless mode; guest sends `{t:"in", l,r,u}`. Room code is
+  `alientransporter-v1-<CODE>`. Online co-op is campaign-only (Endless Run is
+  solo). Host is authoritative simulation; guest renders host snapshots. Host
+  sends `{t:"level"}`, periodic `{t:"s"}` snapshots, and legacy `{t:"sector"}`
+  handling; guest sends `{t:"in", l,r,u}`. Room code is
   shown only after the peer is open. Clear actionable connection errors for bad
   codes, timeouts, and strict/symmetric NAT failures. **No TURN relay is
   bundled**: the old public OpenRelay service is retired/dead; only public
@@ -100,7 +112,7 @@ injected only by the local test harness.
 - Preserve existing vanilla JS/HTML/CSS structure and visual style.
 - After changing `game.js`, `levels.js`, `audio.js`, or `styles.css`, bump the
   `?v=N` query strings in `index.html` so browsers fetch fresh assets. Current
-  version: `v=6`.
+  version: `v=7`.
 - Run `node --check game.js && node --check levels.js && node --check audio.js`
   after JS edits.
 - Keep save changes backward compatible with `saveVersion` migration and
