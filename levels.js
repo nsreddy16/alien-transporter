@@ -505,7 +505,7 @@
     {
       id: 6,
       name: "Core Express",
-      subtitle: "Final run — master every hazard",
+      subtitle: "Master every hazard on the long way home",
       theme: "core",
       goal: 6,
       versusTime: 165,
@@ -800,7 +800,7 @@
     {
       id: 10,
       name: "Core Meltdown",
-      subtitle: "The final gauntlet around the reactor core",
+      subtitle: "A brutal gauntlet around the reactor core",
       theme: "core",
       goal: 8,
       versusTime: 210,

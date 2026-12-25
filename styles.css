@@ -66,6 +66,9 @@ button {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  width: 100%;
+  max-width: 1200px;
+  margin: 0 auto;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -211,7 +214,8 @@ button {
 .stage-wrap {
   position: relative;
   width: 100%;
-  max-width: 1200px;
+  /* Fit inside the viewport on shorter laptops while keeping the 5:3 canvas ratio. */
+  max-width: min(1200px, calc((100vh - 136px) * 5 / 3));
   margin: 0 auto;
   aspect-ratio: 1200 / 720;
   flex-shrink: 0;
@@ -220,6 +224,14 @@ button {
   border: 1px solid var(--border-bright);
   box-shadow: 0 26px 65px var(--shadow), 0 0 0 1px rgba(255, 255, 255, 0.03) inset;
   background: #071724;
+}
+
+/* Keep run-only HUD/toolbar chrome hidden on menu screens without shifting the layout. */
+body:not(.in-run) .hud-strip,
+body:not(.in-run) .toolbar,
+body:not(.in-run) .level-badge,
+body:not(.in-run) .bottom-hint {
+  visibility: hidden;
 }
 
 canvas {
@@ -360,7 +372,7 @@ canvas {
 .stat-strip {
   display: flex;
   justify-content: center;
-  gap: 14px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -368,8 +380,8 @@ canvas {
   background: rgba(132, 204, 240, 0.08);
   border: 1px solid rgba(132, 204, 240, 0.18);
   border-radius: 14px;
-  padding: 10px 16px;
-  min-width: 112px;
+  padding: 9px 12px;
+  min-width: 92px;
 }
 
 .stat-box small {
@@ -604,6 +616,35 @@ canvas {
   color: #bfe9ff;
   font-size: 0.88rem;
   font-weight: 700;
+}
+
+/* Pause help */
+.pause-help {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.pause-keys {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 14px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.pause-keys strong {
+  color: var(--text);
+  margin-right: 4px;
+}
+
+.legend-line {
+  margin: 0;
+  font-size: 0.74rem;
+  line-height: 1.45;
+  color: var(--muted);
 }
 
 /* Footer */

@@ -45,7 +45,26 @@ injected only by the local test harness.
 - Portal appears only after all deliveries are complete, at a random valid
   clear spot; in co-op all living players must enter it to finish.
 - HUD lives on the canvas/header corners; no letter labels on pads (icons/
-  beams/pointer instead). Destination beam and ship pointer stay.
+  beams/pointer instead). Destination beam and ship pointer stay. Header
+  HUD/toolbar/badge/footer are hidden outside gameplay via `body.in-run`.
+- Controls: solo P1 flies with Arrows **or** WASD; local P2 drops in with
+  **Enter** (no longer W) and uses WASD, after which P1 keeps Arrows. Online
+  guest forwards WASD/Arrows. Keep footer/menu/level-select/pause copy in sync.
+- Run safety: starting from active play (including Endless), `R`, toolbar
+  Restart, or Menu opens a confirm dialog before discarding progress. Direct
+  Restart from Pause/Complete/Game Over stays immediate. Window `blur` /
+  hidden `visibilitychange` clears keys/thrust and auto-pauses local/host play
+  during gameplay (never guest). `Esc` closes overlays (levels→menu, shop→
+  return target, online→menu, confirm→cancel); disable/prevent global Space
+  and Enter hijacking when an interactive control is focused. Shop opened
+  from Game Over returns to Game Over using `game.lastSalvage`; from Complete
+  returns to Complete.
+- Level 1 has on-canvas coach prompts until `save.tutorialDone` (set when L1
+  is cleared; migration treats existing `unlocked > 1` saves as done). A short
+  level-name/subtitle intro banner fades in at campaign level start.
+- Canvas backing store is DPR-scaled (capped at 2) via `syncCanvasResolution`;
+  the stage keeps its 5:3 ratio and fits shorter viewport heights, aligned with
+  the 1200px top bar.
 - Endless Run: infinitely generated vertical map, random every run, endless
   until death, high score persisted (`save.endlessBest`,
   `save.endlessBestDrops`). Emphasis on flying and drop-offs over obstacles.
@@ -81,7 +100,7 @@ injected only by the local test harness.
 - Preserve existing vanilla JS/HTML/CSS structure and visual style.
 - After changing `game.js`, `levels.js`, `audio.js`, or `styles.css`, bump the
   `?v=N` query strings in `index.html` so browsers fetch fresh assets. Current
-  version: `v=5`.
+  version: `v=6`.
 - Run `node --check game.js && node --check levels.js && node --check audio.js`
   after JS edits.
 - Keep save changes backward compatible with `saveVersion` migration and

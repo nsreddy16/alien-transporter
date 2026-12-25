@@ -35,6 +35,20 @@
   const overlay = document.getElementById("overlay");
   const levelBadge = document.getElementById("level-badge");
 
+  // Render the canvas backing store at device pixel ratio so the art stays crisp on Retina screens.
+  function syncCanvasResolution() {
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    const w = Math.round(WORLD.width * dpr);
+    const h = Math.round(WORLD.height * dpr);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  syncCanvasResolution();
+  window.addEventListener("resize", syncCanvasResolution);
+
   // Cached HUD refs (the top strip; player gauges are drawn on the canvas itself)
   const hudRefs = {
     goal: document.getElementById("hud-goal"),
@@ -59,6 +73,7 @@
       ownedSkins: ["mint", "cobalt"],
       selectedSkin: "mint",
       autoLevel: true, // assisted auto-leveling is the default
+      tutorialDone: false,
       muted: false,
       endlessBest: 0,
       endlessBestDrops: 0,
@@ -78,6 +93,10 @@
         ...rest,
         saveVersion: 3,
         autoLevel: migrated ? true : parsed.autoLevel !== false,
+        // Existing players who already moved past level 1 don't need the level-1 coach prompts.
+        tutorialDone:
+          parsed.tutorialDone === true ||
+          (parsed.tutorialDone === undefined && (parsed.unlocked || 1) > 1),
         upgrades: { ...defaultSave().upgrades, ...(parsed.upgrades || {}) },
         ownedSkins: Array.isArray(parsed.ownedSkins) ? parsed.ownedSkins : ["mint", "cobalt"],
       };
@@ -116,6 +135,8 @@
     runCoins: 0,
     runDeliveries: 0,
     runCrashes: 0,
+    tutMoved: false,
+    lastSalvage: 0,
     players: [],
     passengers: [],
     leaving: [],
@@ -181,6 +202,9 @@
     },
   };
   let menuNotice = "";
+  let overlayBack = null; // Esc handler for the currently visible overlay (levels/shop/online/confirm)
+  let confirmCancel = null; // Cancel handler while a confirm dialog is open
+  let chromeInRun = null; // Cached body class state for hiding game chrome on menu screens
 
   // Deterministic PRNG for rock shapes & village props (zero jitter!)
   function mulberry32(seed) {
@@ -844,6 +868,8 @@
     game.runCoins = 0;
     game.runDeliveries = 0;
     game.runCrashes = 0;
+    game.tutMoved = false;
+    game.lastSalvage = 0;
     game.lastResult = null;
     game.lastEndlessResult = null;
     game.cameraY = 0;
@@ -953,6 +979,7 @@
     if (activePlay) {
       game.screen = "playing";
       overlay.classList.add("hidden");
+      if (document.activeElement && overlay.contains(document.activeElement)) document.activeElement.blur();
       hudRefs.btnPause.textContent = "Pause";
     }
 
@@ -1044,6 +1071,20 @@
     if (net.mode === "host") return; // online room: P2 is the connected guest
     if (game.coopJoined || game.screen !== "playing") return;
     addPlayer2({ remote: false, silent: false });
+  }
+
+  // Reads flight input for a player. Solo P1 accepts WASD as well as the arrows; once a local
+  // P2 joins, WASD belongs to P2 and P1 keeps the arrows.
+  function getPlayerInput(pl) {
+    if (pl.remote) {
+      return { left: net.keys.left, right: net.keys.right, thrust: net.keys.thrust };
+    }
+    const soloP1 = pl.id === 1 && !game.players.some((p) => p.id === 2 && !p.remote);
+    return {
+      left: keys.has(pl.controls.left) || (soloP1 && keys.has("a")),
+      right: keys.has(pl.controls.right) || (soloP1 && keys.has("d")),
+      thrust: keys.has(pl.controls.thrust) || (soloP1 && keys.has("w")),
+    };
   }
 
   function createPlayer(cfg) {
@@ -1140,16 +1181,105 @@
     });
   }
 
+  // ---------- Confirm dialog & run safety ----------
+  function hasRunProgress() {
+    if (game.screen === "gameover") return false;
+    if (game.level.endless) return true;
+    return game.elapsed > 2.5 || game.runDeliveries > 0 || game.runCoins > 0;
+  }
+
+  function renderConfirmOverlay({ eyebrow = "Confirm", title, body, confirmLabel, cancelLabel = "Keep Flying", onConfirm }) {
+    const prevScreen = game.screen;
+    game.screen = "paused";
+    SFX.setThrust(0);
+    hudRefs.btnPause.textContent = "Resume";
+    overlayBack = null;
+    confirmCancel = () => {
+      confirmCancel = null;
+      if (prevScreen === "paused") {
+        renderPauseOverlay();
+      } else {
+        game.screen = "playing";
+        game.lastTimestamp = performance.now();
+        overlay.classList.add("hidden");
+        hudRefs.btnPause.textContent = "Pause";
+        if (document.activeElement && overlay.contains(document.activeElement)) document.activeElement.blur();
+      }
+    };
+    overlay.innerHTML = `
+      <div class="card compact">
+        <p class="eyebrow">${eyebrow}</p>
+        <h2>${title}</h2>
+        <p class="subtitle">${body}</p>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="act-confirm-yes">${confirmLabel}</button>
+          <button class="btn btn-ghost" id="act-confirm-no">${cancelLabel}</button>
+        </div>
+      </div>
+    `;
+    overlay.classList.remove("hidden");
+    overlay.querySelector("#act-confirm-yes").addEventListener("click", () => {
+      SFX.click();
+      confirmCancel = null;
+      onConfirm();
+    });
+    overlay.querySelector("#act-confirm-no").addEventListener("click", () => {
+      SFX.click();
+      if (confirmCancel) confirmCancel();
+    });
+  }
+
+  function confirmRestartRun() {
+    if (net.mode === "guest") return;
+    const endless = Boolean(game.level.endless);
+    renderConfirmOverlay({
+      eyebrow: endless ? "Endless Run" : `Level ${game.level.id}`,
+      title: endless ? "Start a new run?" : "Restart this level?",
+      body: endless
+        ? "Your current endless score and altitude will be lost."
+        : "Your progress on this run will be lost.",
+      confirmLabel: endless ? "New Run" : "Restart Level",
+      onConfirm: () => restartCurrentRun(),
+    });
+  }
+
+  function confirmLeaveRun() {
+    renderConfirmOverlay({
+      eyebrow: net.mode === "host" ? "Online Co-op · Host" : net.mode === "guest" ? "Online Co-op" : "Main Menu",
+      title: "Leave this run?",
+      body:
+        net.mode === "host"
+          ? "Leaving closes the online room for both pilots."
+          : net.mode === "guest"
+            ? "Leaving disconnects you from the host's room."
+            : "Your progress on this run will be lost.",
+      confirmLabel: net.mode === "offline" ? "Main Menu" : "Leave Room",
+      cancelLabel: "Keep Flying",
+      onConfirm: () => showMenu(),
+    });
+  }
+
   // ---------- Input ----------
   document.addEventListener("keydown", (event) => {
     const key = event.key.toLowerCase();
-    if (["arrowup", "arrowdown", "arrowleft", "arrowright", " ", "enter"].includes(key)) {
+    const target = event.target;
+    const interactive = Boolean(
+      target &&
+        typeof target.closest === "function" &&
+        target.closest("button, input, textarea, select, a, [contenteditable='true']"),
+    );
+    // Let focused buttons/inputs handle Enter and Space themselves.
+    if (interactive && (key === " " || key === "enter")) return;
+
+    const guestInRoom = net.mode === "guest" && net.guestLevelLoaded;
+    const playingLike = game.screen === "playing" || guestInRoom;
+    if (playingLike && ["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(key)) {
       event.preventDefault();
     }
     SFX.unlock();
 
     // Guest in an online room: input is forwarded to the host; Esc/P toggles the room menu.
-    if (net.mode === "guest" && net.guestLevelLoaded) {
+    if (guestInRoom) {
       if ((key === "p" || key === "escape") && !event.repeat) {
         if (net.guestMenuOpen) closeGuestLeaveOverlay();
         else openGuestLeaveOverlay();
@@ -1166,6 +1296,18 @@
     }
 
     if ((key === "p" || key === "escape") && !event.repeat) {
+      if (confirmCancel) {
+        confirmCancel();
+        return;
+      }
+      if (key === "escape" && overlayBack) {
+        SFX.click();
+        overlayBack();
+        return;
+      }
+    }
+
+    if ((key === "p" || key === "escape") && !event.repeat) {
       if (game.screen === "playing") {
         setPaused(true);
         return;
@@ -1176,14 +1318,26 @@
       }
     }
 
-    if (key === "w" && !event.repeat && game.screen === "playing" && !game.coopJoined) {
+    if (key === "enter" && !event.repeat && game.screen === "playing" && !game.coopJoined) {
       dropInPlayer2();
+      return;
     }
 
-    if (key === "r" && !event.repeat && (game.screen === "playing" || game.screen === "paused" || game.screen === "gameover")) {
-      SFX.click();
-      restartCurrentRun();
-      return;
+    if (key === "r" && !event.repeat) {
+      if (game.screen === "playing") {
+        if (hasRunProgress()) {
+          confirmRestartRun();
+          return;
+        }
+      } else if (game.screen === "paused") {
+        SFX.click();
+        restartCurrentRun();
+        return;
+      } else if (game.screen === "gameover") {
+        SFX.click();
+        restartCurrentRun();
+        return;
+      }
     }
 
     if (key === "m" && !event.repeat) {
@@ -1193,27 +1347,38 @@
 
     if ((key === " " || key === "enter") && !event.repeat) {
       if (game.screen === "complete" && game.levelIndex < LEVELS.length - 1) {
+        event.preventDefault();
         SFX.click();
         loadLevelScene(game.levelIndex + 1, true);
         return;
       }
       if (game.screen === "gameover") {
+        event.preventDefault();
         SFX.click();
         restartCurrentRun();
         return;
       }
     }
 
-    keys.add(key);
+    if (game.screen === "playing" && ["arrowup", "arrowdown", "arrowleft", "arrowright", "w", "a", "s", "d", " "].includes(key)) {
+      keys.add(key);
+    }
   });
 
   document.addEventListener("keyup", (event) => {
     keys.delete(event.key.toLowerCase());
   });
 
-  window.addEventListener("blur", () => {
+  function autoPauseOnBlur() {
     keys.clear();
     SFX.setThrust(0);
+    if (game.screen !== "playing" || net.mode === "guest" || confirmCancel) return;
+    setPaused(true);
+  }
+
+  window.addEventListener("blur", autoPauseOnBlur);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) autoPauseOnBlur();
   });
 
   hudRefs.btnMute.addEventListener("click", () => {
@@ -1224,7 +1389,12 @@
     SFX.unlock();
     if (net.mode === "guest") return; // only the host restarts the shared run
     SFX.click();
-    if (game.screen === "playing" || game.screen === "paused" || game.screen === "complete" || game.screen === "gameover") {
+    if (game.screen === "playing") {
+      if (hasRunProgress()) confirmRestartRun();
+      else restartCurrentRun();
+    } else if (game.screen === "paused") {
+      if (!confirmCancel) restartCurrentRun();
+    } else if (game.screen === "complete" || game.screen === "gameover") {
       restartCurrentRun();
     }
   });
@@ -1243,6 +1413,10 @@
   hudRefs.btnMenu.addEventListener("click", () => {
     SFX.unlock();
     SFX.click();
+    if (game.screen === "playing") {
+      confirmLeaveRun();
+      return;
+    }
     showMenu();
   });
 
@@ -1259,6 +1433,7 @@
 
   function setPaused(paused) {
     if (paused) {
+      if (game.screen !== "playing") return;
       game.screen = "paused";
       SFX.setThrust(0);
       renderPauseOverlay();
@@ -1266,6 +1441,9 @@
       game.screen = "playing";
       game.lastTimestamp = performance.now();
       overlay.classList.add("hidden");
+      confirmCancel = null;
+      overlayBack = null;
+      if (document.activeElement && overlay.contains(document.activeElement)) document.activeElement.blur();
     }
     hudRefs.btnPause.textContent = paused ? "Resume" : "Pause";
   }
@@ -1277,25 +1455,27 @@
     game.screen = "menu";
     SFX.setThrust(0);
     hudRefs.btnPause.textContent = "Pause";
+    confirmCancel = null;
+    overlayBack = null;
     loadLevelScene(Math.min(save.unlocked - 1, LEVELS.length - 1), false);
     renderMenuOverlay();
   }
 
   function renderMenuOverlay() {
     game.screen = "menu";
+    overlayBack = null;
     const totalStars = Object.values(save.stars).reduce((a, b) => a + b, 0);
     const maxStars = LEVELS.length * 3;
     const noticeHtml = menuNotice ? `<p class="online-notice">${escapeHtml(menuNotice)}</p>` : "";
     menuNotice = "";
     overlay.innerHTML = `
       <div class="card">
-        <p class="eyebrow">Classic Cavern Space-Taxi · Local &amp; Online Co-op</p>
+        <p class="eyebrow">Classic Cavern Space-Taxi · Solo &amp; Co-op</p>
         <h2 class="title-xl">Alien Transporter</h2>
         <p class="subtitle">
-          Ferry aliens between cozy underground village homes, manage momentum and fuel, land gently
-          on your legs, and mind your two side thrusters — knock one out and you'll have to limp along
-          on the other! Press <strong>W</strong> for local 2P Co-op, host an online room to fly with
-          a friend, or take the <strong>Endless Run</strong> up a fresh random sky-village for a new high score.
+          Ferry aliens between village homes. Fly with the arrow keys or WASD, land gently, refuel,
+          and keep both side thrusters in one piece. Press <strong>Enter</strong> to drop in a
+          second local pilot, host an online room to fly with a friend, or take on the Endless Run.
         </p>
         ${noticeHtml}
 
@@ -1316,7 +1496,7 @@
 
         <label class="toggle-chip">
           <input type="checkbox" id="act-auto-level" ${save.autoLevel ? "checked" : ""} />
-          <span>Auto-leveling assist — on by default (uncheck for manual flight)</span>
+          <span>Keep ship level automatically (off = manual tilt)</span>
         </label>
       </div>
     `;
@@ -1357,26 +1537,30 @@
 
   function renderLevelSelectOverlay() {
     game.screen = "levels";
+    overlayBack = () => renderMenuOverlay();
     const tiles = LEVELS.map((lvl, idx) => {
       const unlocked = idx + 1 <= save.unlocked;
       const stars = save.stars[lvl.id] || 0;
       const starHtml = [1, 2, 3].map((n) => `<span class="${n <= stars ? "" : "dim"}">★</span>`).join("");
-      const best = save.bestTimes[lvl.id] ? `Best ${formatTime(save.bestTimes[lvl.id])}` : `Par ${formatTime(lvl.parTime)}`;
+      const best = save.bestTimes[lvl.id]
+        ? `Best time ${formatTime(save.bestTimes[lvl.id])}`
+        : "Not cleared yet";
+      const target = `3★ under ${formatTime(lvl.parTime)}`;
       return `
         <button class="level-tile" data-idx="${idx}" ${unlocked ? "" : "disabled"}>
           <div class="level-tile-head">
             <span>${lvl.id}. ${lvl.name}</span>
             <span class="stars">${unlocked ? starHtml : "Locked"}</span>
           </div>
-          <div class="level-tile-meta">${lvl.subtitle}</div>
-          <div class="level-tile-meta">${lvl.goal} Aliens · ${best}</div>
+          <div class="level-tile-meta">${unlocked ? lvl.subtitle : "Clear the previous village to unlock"}</div>
+          <div class="level-tile-meta">${unlocked ? `${lvl.goal} aliens · ${target} · ${best}` : ""}</div>
         </button>
       `;
     }).join("");
 
     overlay.innerHTML = `
       <div class="card">
-        <p class="eyebrow">Solo or Drop-in Co-op (Press W)</p>
+        <p class="eyebrow">Solo or Drop-in Co-op (Press Enter)</p>
         <h2>Select a Village</h2>
         <div class="level-grid">${tiles}</div>
         <div class="btn-row">
@@ -1401,6 +1585,12 @@
 
   function renderShopOverlay(returnTo = "menu") {
     game.screen = "shop";
+    const finishShop = () => {
+      if (returnTo === "complete" && game.lastResult) renderCompleteOverlay(game.lastResult);
+      else if (returnTo === "gameover") renderGameOverOverlay(game.lastSalvage || 0);
+      else showMenu();
+    };
+    overlayBack = finishShop;
     const itemsHtml = UPGRADES.map((up) => {
       const lvl = save.upgrades[up.id] || 0;
       const maxed = lvl >= up.maxLevel;
@@ -1442,7 +1632,7 @@
           <div class="skin-row">${skinsHtml}</div>
         </div>
         <div class="btn-row">
-          <button class="btn btn-secondary" id="act-shop-done">${returnTo === "complete" ? "Continue" : "Back to Menu"}</button>
+          <button class="btn btn-secondary" id="act-shop-done">${returnTo === "complete" ? "Continue" : returnTo === "gameover" ? "Back to Results" : "Back to Menu"}</button>
         </div>
       </div>
     `;
@@ -1486,20 +1676,29 @@
 
     overlay.querySelector("#act-shop-done").addEventListener("click", () => {
       SFX.click();
-      if (returnTo === "complete" && game.lastResult) renderCompleteOverlay(game.lastResult);
-      else showMenu();
+      finishShop();
     });
   }
 
   function renderPauseOverlay() {
+    overlayBack = null;
+    confirmCancel = null;
     overlay.innerHTML = `
       <div class="card compact">
-        <p class="eyebrow">${net.mode === "host" ? "Flight On Hold · Online Co-op" : "Flight On Hold"}</p>
+        <p class="eyebrow">${net.mode === "host" ? "Paused · Online Co-op" : "Paused"}</p>
         <h2>Paused</h2>
-        <p class="subtitle">${net.mode === "host" ? "Take a breather — the room is paused for both pilots. Returning to the main menu closes the room." : "Take a breather — your shuttle is safely suspended."}</p>
+        <p class="subtitle">${net.mode === "host" ? "The room is paused for both pilots. Returning to the main menu closes the room." : "Your shuttle is safely on hold."}</p>
+        <div class="pause-help">
+          <div class="pause-keys">
+            <span><strong>P1</strong> Arrows or WASD</span>
+            <span><strong>P2</strong> Press Enter to join · WASD</span>
+            <span><strong>Sound</strong> M</span>
+          </div>
+          <p class="legend-line">Green pads refuel · Blue pads repair · Yellow beams mark drop-offs · Fly into the portal when it opens</p>
+        </div>
         <label class="toggle-chip">
           <input type="checkbox" id="pause-auto-level" ${save.autoLevel ? "checked" : ""} />
-          <span>Auto-leveling assist (default on; off = manual flight)</span>
+          <span>Keep ship level automatically (off = manual tilt)</span>
         </label>
         <div class="btn-row">
           <button class="btn btn-primary" id="act-resume">Resume</button>
@@ -1530,24 +1729,31 @@
 
   function renderCompleteOverlay(res) {
     game.screen = "complete";
+    overlayBack = null;
+    confirmCancel = null;
     SFX.setThrust(0);
 
     const starHtml = [1, 2, 3].map((n) => `<span class="${n <= res.stars ? "" : "dim"}">★</span>`).join("");
     const hasNext = game.levelIndex < LEVELS.length - 1;
+    const isFinale = !hasNext && !game.level.endless;
+    const lvl = game.level;
 
     overlay.innerHTML = `
       <div class="card compact">
-        <p class="eyebrow">Level ${game.level.id} Complete${res.coop ? " · Co-op Team!" : ""}</p>
-        <h2>${game.level.name}</h2>
+        <p class="eyebrow">${isFinale ? "Campaign Complete" : `Level ${lvl.id} Complete`}${res.coop ? " · Co-op Team!" : ""}</p>
+        <h2>${isFinale ? "All Villages Served!" : lvl.name}</h2>
         <div class="stars big">${starHtml}</div>
         <div class="stat-strip">
           <div class="stat-box"><small>Time</small><strong>${formatTime(res.time)}</strong></div>
-          <div class="stat-box"><small>Par (3★)</small><strong>${formatTime(game.level.parTime)}</strong></div>
+          <div class="stat-box"><small>2★ under</small><strong>${formatTime(lvl.silverTime)}</strong></div>
+          <div class="stat-box"><small>3★ under</small><strong>${formatTime(lvl.parTime)}</strong></div>
           <div class="stat-box"><small>Earned</small><strong style="color:#f6b83f">+${res.earnedCoins}c</strong></div>
         </div>
-        <p class="subtitle">Bank balance: <strong>${save.bank} coins</strong>${res.isNewBest ? " · New best time!" : ""}</p>
+        <p class="subtitle">
+          ${isFinale ? `You cleared all ${LEVELS.length} campaign villages! Your shuttles have earned a rest. ` : ""}Bank balance: <strong>${save.bank} coins</strong>${res.isNewBest ? " · New best time!" : ""}
+        </p>
         <div class="btn-row">
-          ${hasNext ? `<button class="btn btn-primary" id="act-next">Next Level →</button>` : `<button class="btn btn-primary" id="act-replay">Play Again</button>`}
+          ${hasNext ? `<button class="btn btn-primary" id="act-next">Next Level →</button>` : `<button class="btn btn-primary" id="act-replay">Fly Again</button>`}
           <button class="btn btn-secondary" id="act-shop">Hangar Shop</button>
           <button class="btn btn-ghost" id="act-levels">Levels</button>
         </div>
@@ -1565,7 +1771,12 @@
 
   function renderGameOverOverlay(bankedCoins) {
     game.screen = "gameover";
+    overlayBack = null;
+    confirmCancel = null;
     SFX.setThrust(0);
+    const salvageLine = bankedCoins > 0
+      ? `You salvaged <strong style="color:#f6b83f">${bankedCoins} coins</strong> (60% of this run's coins) for upgrades.`
+      : "No coins were salvaged this run.";
     const end = game.level.endless ? game.endless : null;
     if (end) {
       const prevBest = end.startBest || 0;
@@ -1593,7 +1804,7 @@
           </div>
           <p class="subtitle">
             ${isNewBest ? "A new personal best high score!" : `Your best is <strong>${best} pts</strong>.`}
-            You also salvaged <strong style="color:#f6b83f">${bankedCoins} coins</strong> for upgrades.
+            ${salvageLine}
           </p>
           <div class="btn-row">
             <button class="btn btn-primary" id="act-retry">New Run (R)</button>
@@ -1605,11 +1816,11 @@
     } else {
       overlay.innerHTML = `
         <div class="card compact">
-          <p class="eyebrow">Hull Lost</p>
+          <p class="eyebrow">Run Over</p>
           <h2>${game.coopJoined ? "Both Shuttles Down" : "Shuttle Down"}</h2>
           <p class="subtitle">
-            You delivered <strong>${game.runDeliveries} / ${game.level.goal}</strong> aliens
-            and salvaged <strong style="color:#f6b83f">${bankedCoins} coins</strong> for upgrades.
+            You delivered <strong>${game.runDeliveries} / ${game.level.goal}</strong> aliens.
+            ${salvageLine}
           </p>
           <div class="btn-row">
             <button class="btn btn-primary" id="act-retry">Retry (R)</button>
@@ -1622,7 +1833,7 @@
     overlay.classList.remove("hidden");
 
     overlay.querySelector("#act-retry").addEventListener("click", () => { SFX.click(); restartCurrentRun(); });
-    overlay.querySelector("#act-shop").addEventListener("click", () => { SFX.click(); renderShopOverlay("menu"); });
+    overlay.querySelector("#act-shop").addEventListener("click", () => { SFX.click(); renderShopOverlay("gameover"); });
     overlay.querySelector("#act-menu").addEventListener("click", () => { SFX.click(); showMenu(); });
   }
 
@@ -1754,14 +1965,19 @@
     game.screen = "online";
     SFX.setThrust(0);
     hudRefs.btnPause.textContent = "Pause";
+    overlayBack = () => {
+      closeNet(true, "left");
+      net.onlineMessage = "";
+      net.onlineMessageIsError = false;
+      renderMenuOverlay();
+    };
     overlay.innerHTML = `
       <div class="card compact">
         <p class="eyebrow">Online Co-op</p>
         <h2>Play with a Friend</h2>
         <p class="subtitle">
           Create a room and share the 5-character code, or type a friend's code to join as Player 2.
-          The host flies P1 (Arrow keys); the guest flies P2 (WASD or Arrow keys). Both shuttles must
-          escape the portal together!
+          Both pilots can fly with WASD or the arrow keys. Both shuttles must escape the portal together.
         </p>
         <div class="online-create">
           <button class="btn btn-primary" id="act-create-room">Create Room</button>
@@ -1812,6 +2028,10 @@
 
   function renderOnlineWaitingOverlay() {
     game.screen = "online";
+    overlayBack = () => {
+      closeNet(true, "host-left");
+      renderOnlineOverlay();
+    };
     overlay.innerHTML = `
       <div class="card compact">
         <p class="eyebrow">Online Co-op · Hosting</p>
@@ -2938,9 +3158,8 @@
         pl.damagedSkid = false;
       }
 
-      const left = pl.remote ? net.keys.left : keys.has(pl.controls.left);
-      const right = pl.remote ? net.keys.right : keys.has(pl.controls.right);
-      const wantThrust = pl.remote ? net.keys.thrust : keys.has(pl.controls.thrust);
+      const { left, right, thrust: wantThrust } = getPlayerInput(pl);
+      if (left || right || wantThrust) game.tutMoved = true;
 
       const thrustLeft = !pl.thrusters.left.broken;
       const thrustRight = !pl.thrusters.right.broken;
@@ -3482,9 +3701,7 @@
 
     // Idle ground friction: with no pilot input the shuttle should settle and stay put
     // instead of creeping/sliding along a pad. Deliberate leaning still nudges it.
-    const leftHeld = pl.remote ? net.keys.left : keys.has(pl.controls.left);
-    const rightHeld = pl.remote ? net.keys.right : keys.has(pl.controls.right);
-    const thrustHeld = pl.remote ? net.keys.thrust : keys.has(pl.controls.thrust);
+    const { left: leftHeld, right: rightHeld, thrust: thrustHeld } = getPlayerInput(pl);
     if ((pl.groundContact || pl.landed || pl.sideContact) && !thrustHeld && !leftHeld && !rightHeld) {
       pl.vx *= Math.pow(0.45, dt);
       if (Math.abs(pl.vx) < 0.03) pl.vx = 0;
@@ -3900,6 +4117,7 @@
     if (!anyAlive) {
       const salvaged = Math.max(0, Math.round(game.runCoins * 0.6));
       save.bank += salvaged;
+      game.lastSalvage = salvaged;
       persistSave();
       SFX.gameOver();
       renderGameOverOverlay(salvaged);
@@ -4128,6 +4346,8 @@
     const isNewBest = !prevBest || time < prevBest;
     if (isNewBest) save.bestTimes[lvl.id] = time;
     if (lvl.id >= save.unlocked && lvl.id < LEVELS.length) save.unlocked = lvl.id + 1;
+    // Level 1 doubles as the tutorial; once it's cleared the coach prompts stay off.
+    if (lvl.id === 1 && !save.tutorialDone) save.tutorialDone = true;
 
     persistSave();
     SFX.levelComplete();
@@ -4214,6 +4434,15 @@
 
   // ---------- Rendering ----------
   function render() {
+    const inRun =
+      game.screen === "playing" ||
+      game.screen === "paused" ||
+      game.screen === "complete" ||
+      game.screen === "gameover";
+    if (chromeInRun !== inRun) {
+      chromeInRun = inRun;
+      document.body.classList.toggle("in-run", inRun);
+    }
     const theme = THEMES[game.level.theme] || THEMES.outpost;
     const camY = game.level.endless ? game.cameraY || 0 : 0;
 
@@ -5969,12 +6198,15 @@
     const tail = "to Join Co-op";
     const lw = ctx.measureText(label).width;
     const tw = ctx.measureText(tail).width;
-    const keyW = 20;
+    ctx.font = "900 8.5px 'Trebuchet MS', sans-serif";
+    const keyLabel = "ENTER";
+    const keyW = Math.max(24, ctx.measureText(keyLabel).width + 12);
     const dotW = 13;
     const gap = 5;
     const total = dotW + lw + gap + keyW + gap + tw;
     let cx = x + (W - total) / 2;
     const cy = y + H / 2;
+    ctx.font = "800 11px 'Trebuchet MS', sans-serif";
 
     ctx.save();
     ctx.shadowColor = "#ff86a8";
@@ -5992,7 +6224,7 @@
     ctx.fillText(label, cx, cy + 0.5);
     cx += lw + gap;
 
-    // Keycap W
+    // Keycap ENTER
     ctx.fillStyle = `rgba(255, 134, 168, ${0.24 + pulse * 0.2})`;
     ctx.strokeStyle = "rgba(255, 176, 200, 0.95)";
     ctx.lineWidth = 1.4;
@@ -6001,15 +6233,88 @@
     ctx.fill();
     ctx.stroke();
     ctx.fillStyle = "#fff2f6";
-    ctx.font = "900 12px 'Trebuchet MS', sans-serif";
+    ctx.font = "900 8.5px 'Trebuchet MS', sans-serif";
     ctx.textAlign = "center";
-    ctx.fillText("W", cx + keyW / 2, cy + 0.8);
+    ctx.fillText(keyLabel, cx + keyW / 2, cy + 0.8);
     cx += keyW + gap;
 
     ctx.font = "800 11px 'Trebuchet MS', sans-serif";
     ctx.textAlign = "left";
     ctx.fillStyle = "#ffd6e2";
     ctx.fillText(tail, cx, cy + 0.5);
+    ctx.restore();
+  }
+
+  function drawLevelIntroBanner() {
+    if (game.screen !== "playing" || game.level.endless) return;
+    if (game.elapsed > 3.6) return;
+    const fadeIn = Math.min(1, game.elapsed / 0.3);
+    const fadeOut = Math.min(1, (3.6 - game.elapsed) / 0.6);
+    const alpha = Math.max(0, Math.min(1, fadeIn * fadeOut));
+    if (alpha <= 0.01) return;
+    const lvl = game.level;
+    const title = `Level ${lvl.id} · ${lvl.name}`;
+    const sub = lvl.subtitle || "";
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "800 14px 'Trebuchet MS', sans-serif";
+    const tw = ctx.measureText(title).width;
+    ctx.font = "700 11px 'Trebuchet MS', sans-serif";
+    const sw = sub ? ctx.measureText(sub).width : 0;
+    const boxW = Math.min(520, Math.max(tw, sw) + 36);
+    const boxX = WORLD.width / 2 - boxW / 2;
+    const boxY = 64;
+    ctx.fillStyle = "rgba(6, 18, 30, 0.78)";
+    ctx.strokeStyle = "rgba(132, 204, 240, 0.3)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxW, sub ? 44 : 30, 12);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#eef7ff";
+    ctx.font = "800 14px 'Trebuchet MS', sans-serif";
+    ctx.fillText(title, WORLD.width / 2, boxY + (sub ? 16 : 15));
+    if (sub) {
+      ctx.fillStyle = "#a9c7db";
+      ctx.font = "700 11px 'Trebuchet MS', sans-serif";
+      ctx.fillText(sub, WORLD.width / 2, boxY + 32);
+    }
+    ctx.restore();
+  }
+
+  function drawTutorialPrompt() {
+    if (game.screen !== "playing") return;
+    if (save.tutorialDone || game.level.id !== 1 || game.level.endless) return;
+    const p1 = game.players[0];
+    let text = "";
+    if (game.portal && game.portal.open) text = "All aliens delivered — fly into the portal!";
+    else if (p1 && p1.passenger) text = "Follow the yellow beam and land on the glowing pad";
+    else if (game.runDeliveries > 0) text = "Grab the next alien · Green pads refuel · Blue pads repair";
+    else if (game.tutMoved) text = "Land gently on a glowing pad to pick up an alien";
+    else text = "Thrust with ↑ or W · Tilt with ← → or A D";
+    if (!text) return;
+
+    ctx.save();
+    ctx.font = "800 12px 'Trebuchet MS', sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const tw = ctx.measureText(text).width;
+    const boxW = tw + 34;
+    const boxH = 28;
+    const boxX = WORLD.width / 2 - boxW / 2;
+    const boxY = WORLD.height - 35;
+    ctx.fillStyle = "rgba(6, 18, 30, 0.88)";
+    ctx.strokeStyle = "rgba(132, 204, 240, 0.36)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxW, boxH, 14);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#eef7ff";
+    ctx.fillText(text, WORLD.width / 2, boxY + boxH / 2 + 0.5);
     ctx.restore();
   }
 
@@ -6022,6 +6327,8 @@
     } else {
       drawJoinHudCard(rightX, HUD_TOP);
     }
+    drawLevelIntroBanner();
+    drawTutorialPrompt();
   }
 
   function drawParticles() {

@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Alien Transporter</title>
-    <link rel="stylesheet" href="./styles.css?v=5" />
+    <link rel="stylesheet" href="./styles.css?v=6" />
   </head>
   <body>
     <main class="app-shell">
@@ -34,7 +34,7 @@
           <button class="icon-btn" id="btn-mute" type="button" title="Mute / Unmute (M)">
             Sound On
           </button>
-          <button class="icon-btn" id="btn-restart" type="button" title="Restart Level (R)">
+          <button class="icon-btn" id="btn-restart" type="button" title="Restart run">
             Restart
           </button>
           <button class="icon-btn" id="btn-pause" type="button" title="Pause (P / Esc)">
@@ -54,19 +54,19 @@
           aria-label="Alien Transporter game"
         ></canvas>
 
-        <div class="overlay" id="overlay"></div>
+        <div class="overlay" id="overlay" role="dialog" aria-modal="true" aria-label="Game menu"></div>
       </section>
 
       <footer class="bottom-hint">
-        <span><strong>P1:</strong> ↑ Thrust · ←/→ Tilt</span>
-        <span><strong>Local P2:</strong> Press W to Join · W Thrust · A/D Tilt</span>
-        <span><strong>Online P2:</strong> WASD / Arrows · <strong>R:</strong> Restart · <strong>P/Esc:</strong> Pause · <strong>M:</strong> Sound</span>
+        <span><strong>P1:</strong> Arrows or WASD · ↑ Thrust · ←/→ Tilt</span>
+        <span><strong>Local P2:</strong> Press Enter to Join · WASD</span>
+        <span><strong>Pause:</strong> P / Esc · <strong>Restart:</strong> R · <strong>M:</strong> Sound</span>
       </footer>
     </main>
 
-    <script src="./audio.js?v=5"></script>
-    <script src="./levels.js?v=5"></script>
+    <script src="./audio.js?v=6"></script>
+    <script src="./levels.js?v=6"></script>
     <script src="./peerjs.min.js"></script>
-    <script src="./game.js?v=5"></script>
+    <script src="./game.js?v=6"></script>
   </body>
 </html>
